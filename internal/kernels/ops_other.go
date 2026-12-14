@@ -18,8 +18,21 @@ func SoftmaxInPlace(x []float32) {
 	softmaxInPlaceGeneric(x)
 }
 
+// LogSoftmaxInPlace 对切片 x 执行数值稳定的原位 LogSoftmax。
+func LogSoftmaxInPlace(x []float32) {
+	logSoftmaxInPlaceGeneric(x)
+}
+
 // SSRUUpdate 执行融合 SSRU 状态更新：
 // f = sigmoid(gate[i]), c[i] = f*c[i] + (1-f)*xProj[i], h[i] = max(c[i], 0)。
 func SSRUUpdate(h, c, gate, xProj []float32) {
 	ssruUpdateGeneric(h, c, gate, xProj)
+}
+
+func qktScale(scores, q, k []float32, seqLen, headDim, kStride int, scale float32) {
+	qktScaleGeneric(scores, q, k, seqLen, headDim, kStride, scale)
+}
+
+func pvAccum(out, scores, v []float32, seqLen, headDim, vStride int) {
+	pvAccumGeneric(out, scores, v, seqLen, headDim, vStride)
 }

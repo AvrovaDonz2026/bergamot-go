@@ -161,6 +161,7 @@ func (m *Model) decodeGreedyWithWorkspace(cache *EncoderCache, eosID int32, maxS
 
 	for step := 0; step < maxSteps; step++ {
 		m.DecoderStep(cache, state, sc, prevTok, step, activeIdx, logits)
+		kernels.LogSoftmaxInPlace(logits)
 
 		bestIdx := 0
 		bestVal := logits[0]
@@ -172,11 +173,7 @@ func (m *Model) decodeGreedyWithWorkspace(cache *EncoderCache, eosID int32, maxS
 		}
 
 		// 累加当前步选定 token 的 log-probability 供结果汇报。
-		var sumExp float64
-		for i := 0; i < vocabOut; i++ {
-			sumExp += float64(kernels.FastExpF32(logits[i] - bestVal))
-		}
-		totalScore += -math.Log(sumExp)
+		totalScore += float64(bestVal)
 
 		tokID := int32(bestIdx)
 		if len(activeIdx) > 0 {
@@ -281,7 +278,7 @@ func (m *Model) decodeBeamWithWorkspace(cache *EncoderCache, eosID int32, maxSte
 		for bi := 0; bi < B; bi++ {
 			hyp := &active[bi]
 			logits := allLogits[bi*vocabOut : (bi+1)*vocabOut]
-			logSoftmaxInPlace(logits)
+			kernels.LogSoftmaxInPlace(logits)
 
 			// 维护降序 top-k (k = min(2*beamSize, vocabOut)) 候选 token。
 			topK = topK[:0]
@@ -442,26 +439,6 @@ func materializeBeamTokens(nodes []beamNode, nodeIdx int32, length int) []int32 
 		cur = nodes[cur].parent
 	}
 	return out
-}
-
-func logSoftmaxInPlace(x []float32) {
-	if len(x) == 0 {
-		return
-	}
-	maxVal := x[0]
-	for _, v := range x[1:] {
-		if v > maxVal {
-			maxVal = v
-		}
-	}
-	var sumExp float64
-	for _, v := range x {
-		sumExp += float64(kernels.FastExpF32(v - maxVal))
-	}
-	logZ := float32(float64(maxVal) + math.Log(sumExp))
-	for i, v := range x {
-		x[i] = v - logZ
-	}
 }
 
 // sortScoredToks 使用零分配插入排序按 lp 降序排列小规模 top-k 切片。

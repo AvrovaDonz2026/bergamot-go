@@ -218,6 +218,27 @@ func softmaxInPlaceGeneric(x []float32) {
 	}
 }
 
+// logSoftmaxInPlaceGeneric 是跨平台标量原位 LogSoftmax 回退实现（基于 FastExpF32）。
+func logSoftmaxInPlaceGeneric(x []float32) {
+	if len(x) == 0 {
+		return
+	}
+	maxVal := x[0]
+	for _, v := range x[1:] {
+		if v > maxVal {
+			maxVal = v
+		}
+	}
+	var sumExp float64
+	for _, v := range x {
+		sumExp += float64(FastExpF32(v - maxVal))
+	}
+	logZ := float32(float64(maxVal) + math.Log(sumExp))
+	for i, v := range x {
+		x[i] = v - logZ
+	}
+}
+
 // ssruUpdateGeneric 是跨平台标量 SSRU 状态更新回退实现：
 // f = sigmoid(gate[i]), c[i] = f*c[i] + (1-f)*xProj[i], h[i] = max(c[i], 0)。
 func ssruUpdateGeneric(h, c, gate, xProj []float32) {
@@ -243,22 +264,21 @@ func ssruUpdateGeneric(h, c, gate, xProj []float32) {
 	}
 }
 
-// AttentionHeadF32 计算单头缩放点积注意力：
-// 先清零 out[:headDim]，再计算 scores[t] = DotF32(q[:headDim], k[t*kStride:t*kStride+headDim]) * scale，
-// 对 scores[:seqLen] 执行原位 SoftmaxInPlace，最后按权重累加 AxpyF32（跳过零权重）。
-func AttentionHeadF32(out, q, k, v, scores []float32, seqLen, headDim, kStride, vStride int, scale float32) {
-	if headDim <= 0 || seqLen <= 0 {
-		return
-	}
-	outH := out[:headDim]
-	clear(outH)
+// qktScaleGeneric 是跨平台回退实现：计算 scores[t] = DotF32(q[:headDim], k[t*kStride:t*kStride+headDim]) * scale。
+func qktScaleGeneric(scores, q, k []float32, seqLen, headDim, kStride int, scale float32) {
 	qh := q[:headDim]
 	sc := scores[:seqLen]
 	for t := 0; t < seqLen; t++ {
 		kOff := t * kStride
 		sc[t] = DotF32(qh, k[kOff:kOff+headDim]) * scale
 	}
-	SoftmaxInPlace(sc)
+}
+
+// pvAccumGeneric 是跨平台回退实现：清零 out[:headDim] 并按 scores[:seqLen] 权重累加 v。
+func pvAccumGeneric(out, scores, v []float32, seqLen, headDim, vStride int) {
+	outH := out[:headDim]
+	clear(outH)
+	sc := scores[:seqLen]
 	for t := 0; t < seqLen; t++ {
 		w := sc[t]
 		if w == 0 {
@@ -267,6 +287,18 @@ func AttentionHeadF32(out, q, k, v, scores []float32, seqLen, headDim, kStride, 
 		vOff := t * vStride
 		AxpyF32(outH, v[vOff:vOff+headDim], w)
 	}
+}
+
+// AttentionHeadF32 计算单头缩放点积注意力：
+// 先调用 qktScale 计算 scores[t] = dot(q, k[t]) * scale，再对 scores[:seqLen] 执行原位 SoftmaxInPlace，
+// 最后调用 pvAccum 将加权和直接写入 out[:headDim]（由 pvAccum 初始化输出为零，无需在 Go 侧 clear(out)）。
+func AttentionHeadF32(out, q, k, v, scores []float32, seqLen, headDim, kStride, vStride int, scale float32) {
+	if headDim <= 0 || seqLen <= 0 {
+		return
+	}
+	qktScale(scores, q, k, seqLen, headDim, kStride, scale)
+	SoftmaxInPlace(scores[:seqLen])
+	pvAccum(out, scores, v, seqLen, headDim, vStride)
 }
 
 // reluInPlaceGeneric 是跨平台标量原位 ReLU 激活回退实现（max(0, x)）。

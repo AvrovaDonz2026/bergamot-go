@@ -23,38 +23,29 @@
 //        再用 VPADDD 累加。
 //
 // 寄存器分配表：
-//   1) gemvI8AVX2（融合 N 循环 1×4 GEMV，含 1 行尾部，融合反量化与可选 Bias）：
+//   1) gemvI8AVX2（融合 N 循环 1×4 GEMV，2× K 展开 64B/iter，含 1 行尾部，融合反量化与可选 Bias）：
 //      GP:  DI = a 基址, SI = b 当前行指针, R10 = bias 指针（可为 0）, R12 = dst 指针
-//           CX = 剩余输出行数 n, R9 = kPadded, R11 = 3*kPadded, AX = k 偏移量
+//           CX = 剩余输出行数 n, R9 = kPadded, R11 = 3*kPadded, R15 = kPadded &^ 63, AX = k 偏移量
 //      YMM: Y0..Y3    = 4 行 int32 点积累加器
-//           Y4 / Y5   = 激活向量 a / |a|（32B/iter）
+//           Y4 / Y5   = 激活向量 a / |a|（32B）
 //           Y6 / Y7   = 权重加载与双路乘加临时寄存器
 //           Y8        = 16 x int16(1) 常量（全函数常驻）
-//      XMM: X9..X12   = 归约临时寄存器
-//           X15       = invScale 广播常量（全函数常驻）
-//   2) dotI8_2x4AVX2（2x4 寄存器分块，零寄存器溢出，2x 权重带宽复用）：
-//      GP:  DI/R11 = a0/a1, SI/DX/CX/R8 = b0..b3, R9 = kPadded, R10 = out, AX = k offset
+//      XMM: X9..X12   = 归约临时寄存器, X15 = invScale 广播常量（全函数常驻）
+//   2) gemm2xNAVX2（融合 N 循环 2×4 GEMM，2× K 展开 64B/iter，含 2×1 尾部，融合反量化与可选 Bias）：
+//      GP:  DI = a0 当前指针, SI = b0 当前指针, R10 = bias 指针（可为 0）, R12 = dst0 指针
+//           DX = dstStride (n*4), CX = 剩余输出行数 n, R9 = kPadded, R11 = 3*kPadded,
+//           R15 = kPadded &^ 63, AX = k 偏移量
 //      YMM: Y0..Y3   = 行 0 的 4 个 int32 累加器，Y4..Y7 = 行 1 的 4 个 int32 累加器
 //           Y8/Y9    = a0 / |a0|，Y10/Y11 = a1 / |a1|
 //           Y12      = 当前权重向量 b_j，Y13/Y14 = 乘加临时寄存器，Y15 = 16 x int16(1)
-//   3) dot4AVX2（1x4 尾行内核）：
-//      GP:  DI = a, SI/DX/CX/R8 = b0..b3, R9 = kPadded, R10 = out, AX = k offset
-//      YMM: Y0..Y3 = 累加器，Y4/Y5 = a / |a|，Y6 = 临时寄存器，Y8 = 16 x int16(1)
-//   4) dot1AVX2（1x1 尾列内核）：
-//      GP:  DI = a, SI = b0, R9 = kPadded, AX = k offset / 返回值
-//      YMM: Y0 = 累加器，Y4/Y5 = a / |a|，Y6 = 临时寄存器，Y8 = 16 x int16(1)
-//   5) quantizeRowAVX2（单行 F32 -> s8 量化，16 floats/iter）：
-//      GP:  DI = dst, SI = src, CX = k, AX = 常量构造 / 标量尾转换
-//      YMM: Y0/Y1 = 两组 8 floats，Y4 = scale 广播，Y5 = 127.0 广播，Y6 = -127.0 广播
-//   6) dotF32AVX2 / axpyF32AVX2（F32 FMA 内核，32 floats/iter 4 路展开）：
-//      GP:  DI = a/dst, SI = b/x, CX = n
-//      YMM: Y0..Y3 = 4 路累加器/目标向量，Y4..Y7 = 源向量/alpha 广播
+//   3) dotI8_2x4AVX2 / dot4AVX2 / dot1AVX2（Shortlist 微内核）
+//   4) quantizeRowAVX2 / dotF32AVX2 / axpyF32AVX2（单行量化与 F32 FMA 内核）
 // =============================================================================
 
 // func gemvI8AVX2(a *int8, b *int8, bias *float32, dst *float32, n, kPadded int, invScale float32)
 // 融合 AVX2 GEMV 内核：将整个 N 循环下沉至汇编，按 4 输出行分块（Y0..Y3）计算无饱和 int8 点积，
-// 尾声内联执行 VCVTDQ2PS + VMULPS(invScale) + 可选 VADDPS(bias) 直接写回 dst，
-// N%4 余数由单行尾部处理，消除 M==1 与奇数 M 尾行路径的 Go->Asm 调用开销。
+// 内层 K 循环 2× 展开至 64B/iter（含 32B 尾部），尾声内联执行 VCVTDQ2PS + VMULPS(invScale) +
+// 可选 VADDPS(bias) 直接写回 dst，N%4 余数由单行尾部处理。
 // 要求 kPadded 为 32 的倍数且 kPadded > 0。
 TEXT ·gemvI8AVX2(SB), NOSPLIT, $0-52
 	MOVQ         a+0(FP), DI
@@ -70,10 +61,12 @@ TEXT ·gemvI8AVX2(SB), NOSPLIT, $0-52
 	CMPQ R9, $0
 	JLE  gemv2_done
 
-	// Y8 = 16 x int16(1)（全函数常驻）；R11 = 3 * kPadded
+	// Y8 = 16 x int16(1)（全函数常驻）；R11 = 3 * kPadded；R15 = kPadded &^ 63
 	VPCMPEQW Y8, Y8, Y8
 	VPSRLW   $15, Y8, Y8
 	LEAQ     (R9)(R9*2), R11
+	MOVQ     R9, R15
+	ANDQ     $-64, R15
 
 	CMPQ CX, $4
 	JL   gemv2_tail1_check
@@ -85,32 +78,99 @@ gemv2_n4_loop:
 	VPXOR Y3, Y3, Y3
 	XORQ  AX, AX
 
-gemv2_n4_kloop:
+	CMPQ AX, R15
+	JGE  gemv2_n4_ktail32
+
+gemv2_n4_kloop64:
+	// --- 第 1 个 32B 块 ---
+	VMOVDQU    0(DI)(AX*1), Y4
+	VPABSB     Y4, Y5
+	PREFETCHT0 128(SI)
+	PREFETCHT0 128(SI)(R9*1)
+	PREFETCHT0 128(SI)(R9*2)
+	PREFETCHT0 128(SI)(R11*1)
+
+	VMOVDQU    0(SI), Y6
+	VPSIGNB    Y4, Y6, Y6
+	VPMADDUBSW Y6, Y5, Y6
+	VPMADDWD   Y8, Y6, Y6
+	VPADDD     Y6, Y0, Y0
+
+	VMOVDQU    0(SI)(R9*1), Y7
+	VPSIGNB    Y4, Y7, Y7
+	VPMADDUBSW Y7, Y5, Y7
+	VPMADDWD   Y8, Y7, Y7
+	VPADDD     Y7, Y1, Y1
+
+	VMOVDQU    0(SI)(R9*2), Y6
+	VPSIGNB    Y4, Y6, Y6
+	VPMADDUBSW Y6, Y5, Y6
+	VPMADDWD   Y8, Y6, Y6
+	VPADDD     Y6, Y2, Y2
+
+	VMOVDQU    0(SI)(R11*1), Y7
+	VPSIGNB    Y4, Y7, Y7
+	VPMADDUBSW Y7, Y5, Y7
+	VPMADDWD   Y8, Y7, Y7
+	VPADDD     Y7, Y3, Y3
+
+	// --- 第 2 个 32B 块 ---
+	VMOVDQU 32(DI)(AX*1), Y4
+	VPABSB  Y4, Y5
+
+	VMOVDQU    32(SI), Y6
+	VPSIGNB    Y4, Y6, Y6
+	VPMADDUBSW Y6, Y5, Y6
+	VPMADDWD   Y8, Y6, Y6
+	VPADDD     Y6, Y0, Y0
+
+	VMOVDQU    32(SI)(R9*1), Y7
+	VPSIGNB    Y4, Y7, Y7
+	VPMADDUBSW Y7, Y5, Y7
+	VPMADDWD   Y8, Y7, Y7
+	VPADDD     Y7, Y1, Y1
+
+	VMOVDQU    32(SI)(R9*2), Y6
+	VPSIGNB    Y4, Y6, Y6
+	VPMADDUBSW Y6, Y5, Y6
+	VPMADDWD   Y8, Y6, Y6
+	VPADDD     Y6, Y2, Y2
+
+	VMOVDQU    32(SI)(R11*1), Y7
+	VPSIGNB    Y4, Y7, Y7
+	VPMADDUBSW Y7, Y5, Y7
+	VPMADDWD   Y8, Y7, Y7
+	VPADDD     Y7, Y3, Y3
+
+	ADDQ $64, SI
+	ADDQ $64, AX
+	CMPQ AX, R15
+	JL   gemv2_n4_kloop64
+
+gemv2_n4_ktail32:
+	CMPQ    AX, R9
+	JGE     gemv2_n4_kdone
 	VMOVDQU (DI)(AX*1), Y4
 	VPABSB  Y4, Y5
 
-	// 行 0
 	VMOVDQU    (SI), Y6
 	VPSIGNB    Y4, Y6, Y6
 	VPMADDUBSW Y6, Y5, Y6
 	VPMADDWD   Y8, Y6, Y6
 	VPADDD     Y6, Y0, Y0
 
-	// 行 1
 	VMOVDQU    (SI)(R9*1), Y7
 	VPSIGNB    Y4, Y7, Y7
 	VPMADDUBSW Y7, Y5, Y7
 	VPMADDWD   Y8, Y7, Y7
 	VPADDD     Y7, Y1, Y1
 
-	// 行 2
 	VMOVDQU    (SI)(R9*2), Y6
 	VPSIGNB    Y4, Y6, Y6
 	VPMADDUBSW Y6, Y5, Y6
 	VPMADDWD   Y8, Y6, Y6
 	VPADDD     Y6, Y2, Y2
 
-	// 行 3
 	VMOVDQU    (SI)(R11*1), Y7
 	VPSIGNB    Y4, Y7, Y7
 	VPMADDUBSW Y7, Y5, Y7
@@ -118,10 +178,8 @@ gemv2_n4_kloop:
 	VPADDD     Y7, Y3, Y3
 
 	ADDQ $32, SI
-	ADDQ $32, AX
-	CMPQ AX, R9
-	JL   gemv2_n4_kloop
 
+gemv2_n4_kdone:
 	// 循环后 SI = b_base + kPadded，加 3*kPadded 指向 b_base + 4*kPadded
 	ADDQ R11, SI
 
@@ -193,6 +251,320 @@ gemv2_n1_nobias:
 	JNZ    gemv2_n1_loop
 
 gemv2_done:
+	VZEROUPPER
+	RET
+
+// func gemm2xNAVX2(a *int8, b *int8, bias *float32, dst *float32, invScales *float32, n, kPadded int)
+// 融合 AVX2 2×N GEMM 内核：对连续 2 行激活 a[0..1] 将整个 N 循环下沉至汇编，
+// 按 4 输出行分块使用 Y0..Y7 累加器执行 2×4 寄存器分块计算（2× K 展开 64B/iter），
+// 尾声内联执行 VCVTDQ2PS + VMULPS(invScales[0..1]) + 可选 VADDPS(bias) 写回 dst0..dst1，
+// N%4 余数由 2×1 尾部统一处理，消除 AVX2 M>=2 路径的 Go->Asm 调用开销。
+// 要求 kPadded 为 32 的倍数且 kPadded > 0。
+TEXT ·gemm2xNAVX2(SB), NOSPLIT, $0-56
+	MOVQ b+8(FP), SI
+	MOVQ bias+16(FP), R10
+	MOVQ dst+24(FP), R12
+	MOVQ n+40(FP), CX
+	MOVQ kPadded+48(FP), R9
+
+	CMPQ CX, $0
+	JLE  gemm2xN_done
+	CMPQ R9, $0
+	JLE  gemm2xN_done
+
+	// Y15 = 16 x int16(1)（全函数常驻）；R11 = 3 * kPadded；R15 = kPadded &^ 63；DX = n * 4
+	VPCMPEQW Y15, Y15, Y15
+	VPSRLW   $15, Y15, Y15
+	LEAQ     (R9)(R9*2), R11
+	MOVQ     R9, R15
+	ANDQ     $-64, R15
+	MOVQ     CX, DX
+	SHLQ     $2, DX
+
+	CMPQ CX, $4
+	JL   gemm2xN_tail1_check
+
+gemm2xN_n4_loop:
+	MOVQ  a+0(FP), DI
+	VPXOR Y0, Y0, Y0
+	VPXOR Y1, Y1, Y1
+	VPXOR Y2, Y2, Y2
+	VPXOR Y3, Y3, Y3
+	VPXOR Y4, Y4, Y4
+	VPXOR Y5, Y5, Y5
+	VPXOR Y6, Y6, Y6
+	VPXOR Y7, Y7, Y7
+	XORQ  AX, AX
+
+	CMPQ AX, R15
+	JGE  gemm2xN_n4_ktail32
+
+gemm2xN_n4_kloop64:
+	// --- 第 1 个 32B 块 ---
+	VMOVDQU    0(DI), Y8
+	VPABSB     Y8, Y9
+	VMOVDQU    0(DI)(R9*1), Y10
+	VPABSB     Y10, Y11
+	PREFETCHT0 128(SI)
+	PREFETCHT0 128(SI)(R9*1)
+	PREFETCHT0 128(SI)(R9*2)
+	PREFETCHT0 128(SI)(R11*1)
+
+	VMOVDQU    0(SI), Y12
+	VPSIGNB    Y8, Y12, Y13
+	VPSIGNB    Y10, Y12, Y14
+	VPMADDUBSW Y13, Y9, Y13
+	VPMADDUBSW Y14, Y11, Y14
+	VPMADDWD   Y15, Y13, Y13
+	VPMADDWD   Y15, Y14, Y14
+	VPADDD     Y13, Y0, Y0
+	VPADDD     Y14, Y4, Y4
+
+	VMOVDQU    0(SI)(R9*1), Y12
+	VPSIGNB    Y8, Y12, Y13
+	VPSIGNB    Y10, Y12, Y14
+	VPMADDUBSW Y13, Y9, Y13
+	VPMADDUBSW Y14, Y11, Y14
+	VPMADDWD   Y15, Y13, Y13
+	VPMADDWD   Y15, Y14, Y14
+	VPADDD     Y13, Y1, Y1
+	VPADDD     Y14, Y5, Y5
+
+	VMOVDQU    0(SI)(R9*2), Y12
+	VPSIGNB    Y8, Y12, Y13
+	VPSIGNB    Y10, Y12, Y14
+	VPMADDUBSW Y13, Y9, Y13
+	VPMADDUBSW Y14, Y11, Y14
+	VPMADDWD   Y15, Y13, Y13
+	VPMADDWD   Y15, Y14, Y14
+	VPADDD     Y13, Y2, Y2
+	VPADDD     Y14, Y6, Y6
+
+	VMOVDQU    0(SI)(R11*1), Y12
+	VPSIGNB    Y8, Y12, Y13
+	VPSIGNB    Y10, Y12, Y14
+	VPMADDUBSW Y13, Y9, Y13
+	VPMADDUBSW Y14, Y11, Y14
+	VPMADDWD   Y15, Y13, Y13
+	VPMADDWD   Y15, Y14, Y14
+	VPADDD     Y13, Y3, Y3
+	VPADDD     Y14, Y7, Y7
+
+	// --- 第 2 个 32B 块 ---
+	VMOVDQU 32(DI), Y8
+	VPABSB  Y8, Y9
+	VMOVDQU 32(DI)(R9*1), Y10
+	VPABSB  Y10, Y11
+
+	VMOVDQU    32(SI), Y12
+	VPSIGNB    Y8, Y12, Y13
+	VPSIGNB    Y10, Y12, Y14
+	VPMADDUBSW Y13, Y9, Y13
+	VPMADDUBSW Y14, Y11, Y14
+	VPMADDWD   Y15, Y13, Y13
+	VPMADDWD   Y15, Y14, Y14
+	VPADDD     Y13, Y0, Y0
+	VPADDD     Y14, Y4, Y4
+
+	VMOVDQU    32(SI)(R9*1), Y12
+	VPSIGNB    Y8, Y12, Y13
+	VPSIGNB    Y10, Y12, Y14
+	VPMADDUBSW Y13, Y9, Y13
+	VPMADDUBSW Y14, Y11, Y14
+	VPMADDWD   Y15, Y13, Y13
+	VPMADDWD   Y15, Y14, Y14
+	VPADDD     Y13, Y1, Y1
+	VPADDD     Y14, Y5, Y5
+
+	VMOVDQU    32(SI)(R9*2), Y12
+	VPSIGNB    Y8, Y12, Y13
+	VPSIGNB    Y10, Y12, Y14
+	VPMADDUBSW Y13, Y9, Y13
+	VPMADDUBSW Y14, Y11, Y14
+	VPMADDWD   Y15, Y13, Y13
+	VPMADDWD   Y15, Y14, Y14
+	VPADDD     Y13, Y2, Y2
+	VPADDD     Y14, Y6, Y6
+
+	VMOVDQU    32(SI)(R11*1), Y12
+	VPSIGNB    Y8, Y12, Y13
+	VPSIGNB    Y10, Y12, Y14
+	VPMADDUBSW Y13, Y9, Y13
+	VPMADDUBSW Y14, Y11, Y14
+	VPMADDWD   Y15, Y13, Y13
+	VPMADDWD   Y15, Y14, Y14
+	VPADDD     Y13, Y3, Y3
+	VPADDD     Y14, Y7, Y7
+
+	ADDQ $64, DI
+	ADDQ $64, SI
+	ADDQ $64, AX
+	CMPQ AX, R15
+	JL   gemm2xN_n4_kloop64
+
+gemm2xN_n4_ktail32:
+	CMPQ    AX, R9
+	JGE     gemm2xN_n4_kdone
+	VMOVDQU (DI), Y8
+	VPABSB  Y8, Y9
+	VMOVDQU (DI)(R9*1), Y10
+	VPABSB  Y10, Y11
+
+	VMOVDQU    (SI), Y12
+	VPSIGNB    Y8, Y12, Y13
+	VPSIGNB    Y10, Y12, Y14
+	VPMADDUBSW Y13, Y9, Y13
+	VPMADDUBSW Y14, Y11, Y14
+	VPMADDWD   Y15, Y13, Y13
+	VPMADDWD   Y15, Y14, Y14
+	VPADDD     Y13, Y0, Y0
+	VPADDD     Y14, Y4, Y4
+
+	VMOVDQU    (SI)(R9*1), Y12
+	VPSIGNB    Y8, Y12, Y13
+	VPSIGNB    Y10, Y12, Y14
+	VPMADDUBSW Y13, Y9, Y13
+	VPMADDUBSW Y14, Y11, Y14
+	VPMADDWD   Y15, Y13, Y13
+	VPMADDWD   Y15, Y14, Y14
+	VPADDD     Y13, Y1, Y1
+	VPADDD     Y14, Y5, Y5
+
+	VMOVDQU    (SI)(R9*2), Y12
+	VPSIGNB    Y8, Y12, Y13
+	VPSIGNB    Y10, Y12, Y14
+	VPMADDUBSW Y13, Y9, Y13
+	VPMADDUBSW Y14, Y11, Y14
+	VPMADDWD   Y15, Y13, Y13
+	VPMADDWD   Y15, Y14, Y14
+	VPADDD     Y13, Y2, Y2
+	VPADDD     Y14, Y6, Y6
+
+	VMOVDQU    (SI)(R11*1), Y12
+	VPSIGNB    Y8, Y12, Y13
+	VPSIGNB    Y10, Y12, Y14
+	VPMADDUBSW Y13, Y9, Y13
+	VPMADDUBSW Y14, Y11, Y14
+	VPMADDWD   Y15, Y13, Y13
+	VPMADDWD   Y15, Y14, Y14
+	VPADDD     Y13, Y3, Y3
+	VPADDD     Y14, Y7, Y7
+
+	ADDQ $32, SI
+
+gemm2xN_n4_kdone:
+	// 循环后 SI = b_base + kPadded，加 3*kPadded 指向 b_base + 4*kPadded
+	ADDQ R11, SI
+
+	// 归约行 0 (Y0..Y3) -> X0，行 1 (Y4..Y7) -> X4
+	VEXTRACTI128 $1, Y0, X8
+	VPADDD       X0, X8, X0
+	VEXTRACTI128 $1, Y1, X9
+	VPADDD       X1, X9, X1
+	VEXTRACTI128 $1, Y2, X10
+	VPADDD       X2, X10, X2
+	VEXTRACTI128 $1, Y3, X11
+	VPADDD       X3, X11, X3
+	VPHADDD      X1, X0, X0
+	VPHADDD      X3, X2, X2
+	VPHADDD      X2, X0, X0
+
+	VEXTRACTI128 $1, Y4, X8
+	VPADDD       X4, X8, X4
+	VEXTRACTI128 $1, Y5, X9
+	VPADDD       X5, X9, X5
+	VEXTRACTI128 $1, Y6, X10
+	VPADDD       X6, X10, X6
+	VEXTRACTI128 $1, Y7, X11
+	VPADDD       X7, X11, X7
+	VPHADDD      X5, X4, X4
+	VPHADDD      X7, X6, X6
+	VPHADDD      X6, X4, X4
+
+	// 融合尾声：int32 -> float32 -> *invScales[0..1] -> +bias
+	VCVTDQ2PS    X0, X0
+	VCVTDQ2PS    X4, X4
+	MOVQ         invScales+32(FP), AX
+	VBROADCASTSS 0(AX), X12
+	VBROADCASTSS 4(AX), X13
+	VMULPS       X12, X0, X0
+	VMULPS       X13, X4, X4
+
+	TESTQ   R10, R10
+	JZ      gemm2xN_n4_nobias
+	VMOVUPS (R10), X14
+	VADDPS  X14, X0, X0
+	VADDPS  X14, X4, X4
+	ADDQ    $16, R10
+
+gemm2xN_n4_nobias:
+	VMOVUPS X0, (R12)
+	VMOVUPS X4, (R12)(DX*1)
+	ADDQ    $16, R12
+	SUBQ    $4, CX
+	CMPQ    CX, $4
+	JGE     gemm2xN_n4_loop
+
+gemm2xN_tail1_check:
+	CMPQ CX, $0
+	JLE  gemm2xN_done
+
+gemm2xN_n1_loop:
+	MOVQ  a+0(FP), DI
+	VPXOR Y0, Y0, Y0
+	VPXOR Y1, Y1, Y1
+	XORQ  AX, AX
+
+gemm2xN_n1_kloop:
+	VMOVDQU    (DI), Y8
+	VPABSB     Y8, Y9
+	VMOVDQU    (DI)(R9*1), Y10
+	VPABSB     Y10, Y11
+	VMOVDQU    (SI), Y12
+	VPSIGNB    Y8, Y12, Y13
+	VPSIGNB    Y10, Y12, Y14
+	VPMADDUBSW Y13, Y9, Y13
+	VPMADDUBSW Y14, Y11, Y14
+	VPMADDWD   Y15, Y13, Y13
+	VPMADDWD   Y15, Y14, Y14
+	VPADDD     Y13, Y0, Y0
+	VPADDD     Y14, Y1, Y1
+	ADDQ       $32, DI
+	ADDQ       $32, SI
+	ADDQ       $32, AX
+	CMPQ       AX, R9
+	JL         gemm2xN_n1_kloop
+
+	VEXTRACTI128 $1, Y0, X8
+	VPADDD       X0, X8, X0
+	VPHADDD      X0, X0, X0
+	VPHADDD      X0, X0, X0
+
+	VEXTRACTI128 $1, Y1, X9
+	VPADDD       X1, X9, X1
+	VPHADDD      X1, X1, X1
+	VPHADDD      X1, X1, X1
+
+	VCVTDQ2PS X0, X0
+	VCVTDQ2PS X1, X1
+	MOVQ      invScales+32(FP), AX
+	VMULSS    0(AX), X0, X0
+	VMULSS    4(AX), X1, X1
+	TESTQ     R10, R10
+	JZ        gemm2xN_n1_nobias
+	VMOVSS    (R10), X14
+	VADDSS    X14, X0, X0
+	VADDSS    X14, X1, X1
+	ADDQ      $4, R10
+
+gemm2xN_n1_nobias:
+	VMOVSS X0, (R12)
+	VMOVSS X1, (R12)(DX*1)
+	ADDQ   $4, R12
+	DECQ   CX
+	JNZ    gemm2xN_n1_loop
+
+gemm2xN_done:
 	VZEROUPPER
 	RET
 

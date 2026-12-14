@@ -6,6 +6,9 @@ package kernels
 func gemvI8AVX2(a *int8, b *int8, bias *float32, dst *float32, n, kPadded int, invScale float32)
 
 //go:noescape
+func gemm2xNAVX2(a *int8, b *int8, bias *float32, dst *float32, invScales *float32, n, kPadded int)
+
+//go:noescape
 func dotI8_2x4AVX2(a0, a1 *int8, b0, b1, b2, b3 *int8, kPadded int, out *int32)
 
 //go:noescape
@@ -57,7 +60,7 @@ func (b *avx2Backend) QuantizeF32(dst []int8, scales []float32, src []float32, M
 	}
 }
 
-// MatMulI8 采用 2x4 寄存器分块微内核（dotI8_2x4AVX2）与融合 1x4 GEMV（gemvI8AVX2）执行完整 INT8 矩阵乘与反量化。
+// MatMulI8 采用融合 2×N 汇编内核（gemm2xNAVX2）与融合 1×4 GEMV（gemvI8AVX2）执行完整 INT8 矩阵乘与反量化。
 func (b *avx2Backend) MatMulI8(dst []float32, a []int8, aScales []float32, bm *PackedMatrix, bias []float32, M int) {
 	N := bm.N
 	kPadded := bm.KPadded
@@ -79,73 +82,33 @@ func (b *avx2Backend) MatMulI8(dst []float32, a []int8, aScales []float32, bm *P
 		return
 	}
 
-	var acc8 [8]int32
-	m := 0
-	for ; m+1 < M; m += 2 {
-		a0 := &a[m*kPadded]
-		a1 := &a[(m+1)*kPadded]
-		dst0 := dst[m*N : m*N+N]
-		dst1 := dst[(m+1)*N : (m+1)*N+N]
-		inv0 := float32(1.0) / (aScales[m] * quantMultB)
-		inv1 := float32(1.0) / (aScales[m+1] * quantMultB)
-
-		n := 0
-		for ; n+3 < N; n += 4 {
-			dotI8_2x4AVX2(
-				a0, a1,
-				&bData[n*kPadded],
-				&bData[(n+1)*kPadded],
-				&bData[(n+2)*kPadded],
-				&bData[(n+3)*kPadded],
-				kPadded,
-				&acc8[0],
-			)
-			if bias != nil {
-				b0, b1, b2, b3 := bias[n], bias[n+1], bias[n+2], bias[n+3]
-				dst0[n] = float32(acc8[0])*inv0 + b0
-				dst0[n+1] = float32(acc8[1])*inv0 + b1
-				dst0[n+2] = float32(acc8[2])*inv0 + b2
-				dst0[n+3] = float32(acc8[3])*inv0 + b3
-
-				dst1[n] = float32(acc8[4])*inv1 + b0
-				dst1[n+1] = float32(acc8[5])*inv1 + b1
-				dst1[n+2] = float32(acc8[6])*inv1 + b2
-				dst1[n+3] = float32(acc8[7])*inv1 + b3
-			} else {
-				dst0[n] = float32(acc8[0]) * inv0
-				dst0[n+1] = float32(acc8[1]) * inv0
-				dst0[n+2] = float32(acc8[2]) * inv0
-				dst0[n+3] = float32(acc8[3]) * inv0
-
-				dst1[n] = float32(acc8[4]) * inv1
-				dst1[n+1] = float32(acc8[5]) * inv1
-				dst1[n+2] = float32(acc8[6]) * inv1
-				dst1[n+3] = float32(acc8[7]) * inv1
-			}
-		}
-		for ; n < N; n++ {
-			bPtr := &bData[n*kPadded]
-			v0 := float32(dot1AVX2(a0, bPtr, kPadded)) * inv0
-			v1 := float32(dot1AVX2(a1, bPtr, kPadded)) * inv1
-			if bias != nil {
-				bv := bias[n]
-				v0 += bv
-				v1 += bv
-			}
-			dst0[n] = v0
-			dst1[n] = v1
-		}
-	}
-
 	var biasPtr *float32
 	if bias != nil {
 		biasPtr = &bias[0]
 	}
+	bPtr := &bData[0]
+
+	var inv2 [2]float32
+	m := 0
+	for ; m+1 < M; m += 2 {
+		inv2[0] = float32(1.0) / (aScales[m] * quantMultB)
+		inv2[1] = float32(1.0) / (aScales[m+1] * quantMultB)
+		gemm2xNAVX2(
+			&a[m*kPadded],
+			bPtr,
+			biasPtr,
+			&dst[m*N],
+			&inv2[0],
+			N,
+			kPadded,
+		)
+	}
+
 	for ; m < M; m++ {
 		invScale := float32(1.0) / (aScales[m] * quantMultB)
 		gemvI8AVX2(
 			&a[m*kPadded],
-			&bData[0],
+			bPtr,
 			biasPtr,
 			&dst[m*N],
 			N,

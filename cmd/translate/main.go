@@ -2,7 +2,7 @@
 //
 // 支持三种运行模式：
 //  1. HTTP 服务模式（-serve :8080）：暴露 GET /health 与 POST /translate JSON 接口，
-//     底层复用并发安全的 engine.Engine 实现多语种懒加载、英语 Pivot 路由与多核分句并行。
+//     底层通过 DynamicBatcher + 常驻 WorkerPool 实现并发请求动态聚合、多语种懒加载、英语 Pivot 路由与微批并行。
 //  2. 多语言 CLI 模式（-models-dir + -from + -to）：自动发现或按需下载模型，支持单条文本或 stdin 流式翻译。
 //  3. 单模型 CLI 模式（-model + -vocab 或 -srcvocab/-trgvocab）：直接加载指定 Marian 权重，适合调试与微基准测试。
 package main
@@ -46,9 +46,17 @@ func main() {
 	toLang := flag.String("to", "", "target language code (e.g. en, zh, de, fr)")
 	autoDownload := flag.Bool("download", false, "auto-download missing model pairs into -models-dir")
 	workers := flag.Int("workers", 0, "number of concurrent worker goroutines (<=0 defaults to NumCPU)")
+	batchSize := flag.Int("batch-size", 4, "intra-worker greedy micro-batch size (<=1 disables micro-batching)")
+	maxBatch := flag.Int("max-batch", 8, "HTTP dynamic batcher max requests per batch")
+	batchWait := flag.Duration("batch-wait", 2*time.Millisecond, "HTTP dynamic batcher max wait duration")
 	serveAddr := flag.String("serve", "", "listen address for HTTP JSON server (e.g. :8080)")
 
 	flag.Parse()
+
+	effectiveBatchSize := *batchSize
+	if effectiveBatchSize <= 1 {
+		effectiveBatchSize = 1
+	}
 
 	// 模式 1：HTTP JSON 翻译服务
 	if *serveAddr != "" {
@@ -63,14 +71,15 @@ func main() {
 			UseShortlist: !*noShortlist,
 			AutoDownload: *autoDownload,
 			Workers:      *workers,
-		})
+			BatchSize:    effectiveBatchSize,
+		}, *maxBatch, *batchWait)
 		return
 	}
 
 	// 模式 2：多语言自动路由 CLI
 	if *modelPath == "" && (*modelsDir != "" || *fromLang != "" || *toLang != "") {
 		if *fromLang == "" || *toLang == "" {
-			fmt.Fprintln(os.Stderr, "usage (multi-lang): translate -models-dir <dir> -from <lang> -to <lang> [-download] [-workers N] [-backend auto|avx512|avx2|neon|generic] [-beam 1] [-text \"...\"] [-bench]")
+			fmt.Fprintln(os.Stderr, "usage (multi-lang): translate -models-dir <dir> -from <lang> -to <lang> [-download] [-workers N] [-batch-size 4] [-backend auto|avx512|avx2|neon|generic] [-beam 1] [-text \"...\"] [-bench]")
 			os.Exit(2)
 		}
 		dir := *modelsDir
@@ -84,6 +93,7 @@ func main() {
 			UseShortlist: !*noShortlist,
 			AutoDownload: *autoDownload,
 			Workers:      *workers,
+			BatchSize:    effectiveBatchSize,
 		}, *fromLang, *toLang, *text, *bench)
 		return
 	}
@@ -100,8 +110,8 @@ func main() {
 	if *modelPath == "" || srcVocab == "" || trgVocab == "" {
 		fmt.Fprintln(os.Stderr, "usage:")
 		fmt.Fprintln(os.Stderr, "  single-model: translate -model <model.bin> (-vocab <vocab.spm> | -srcvocab <src.spm> -trgvocab <trg.spm>) [-shortlist <lex.bin>] [-no-shortlist] [-backend auto|avx512|avx2|neon|generic] [-beam 1] [-text \"...\"] [-bench]")
-		fmt.Fprintln(os.Stderr, "  multi-lang:   translate -models-dir <dir> -from <lang> -to <lang> [-download] [-workers N] [-text \"...\"] [-bench]")
-		fmt.Fprintln(os.Stderr, "  http server:  translate -serve :8080 -models-dir <dir> [-download] [-workers N] [-backend auto]")
+		fmt.Fprintln(os.Stderr, "  multi-lang:   translate -models-dir <dir> -from <lang> -to <lang> [-download] [-workers N] [-batch-size 4] [-text \"...\"] [-bench]")
+		fmt.Fprintln(os.Stderr, "  http server:  translate -serve :8080 -models-dir <dir> [-download] [-workers N] [-batch-size 4] [-max-batch 8] [-batch-wait 2ms] [-backend auto]")
 		os.Exit(2)
 	}
 
@@ -230,6 +240,7 @@ func runEngineCLI(cfg engine.Config, fromLang, toLang, text string, bench bool) 
 		fmt.Fprintf(os.Stderr, "error initializing engine: %v\n", err)
 		os.Exit(1)
 	}
+	defer eng.Close()
 
 	if text != "" {
 		res, err := eng.Translate(fromLang, toLang, text)
@@ -243,8 +254,8 @@ func runEngineCLI(cfg engine.Config, fromLang, toLang, text string, bench bool) 
 			if res.Latency.Seconds() > 0 {
 				tokPerSec = float64(res.DstTokens) / res.Latency.Seconds()
 			}
-			fmt.Fprintf(os.Stderr, "[bench] route=%v sentences=%d src_tokens=%d dst_tokens=%d latency=%v throughput=%.2f tok/s backend=%s workers=%d\n",
-				res.Route, res.Sentences, res.SrcTokens, res.DstTokens, res.Latency.Round(time.Microsecond), tokPerSec, eng.Backend().Name(), eng.Workers())
+			fmt.Fprintf(os.Stderr, "[bench] route=%v sentences=%d src_tokens=%d dst_tokens=%d latency=%v throughput=%.2f tok/s backend=%s workers=%d batch_size=%d\n",
+				res.Route, res.Sentences, res.SrcTokens, res.DstTokens, res.Latency.Round(time.Microsecond), tokPerSec, eng.Backend().Name(), eng.Workers(), eng.BatchSize())
 		}
 		return
 	}
@@ -283,8 +294,8 @@ func runEngineCLI(cfg engine.Config, fromLang, toLang, text string, bench bool) 
 		if totalDur.Seconds() > 0 {
 			tokPerSec = float64(totalDst) / totalDur.Seconds()
 		}
-		fmt.Fprintf(os.Stderr, "[bench] route=%v lines=%d src_tokens=%d dst_tokens=%d total_latency=%v throughput=%.2f tok/s backend=%s workers=%d\n",
-			lastRoute, lines, totalSrc, totalDst, totalDur.Round(time.Microsecond), tokPerSec, eng.Backend().Name(), eng.Workers())
+		fmt.Fprintf(os.Stderr, "[bench] route=%v lines=%d src_tokens=%d dst_tokens=%d total_latency=%v throughput=%.2f tok/s backend=%s workers=%d batch_size=%d\n",
+			lastRoute, lines, totalSrc, totalDst, totalDur.Round(time.Microsecond), tokPerSec, eng.Backend().Name(), eng.Workers(), eng.BatchSize())
 	}
 }
 
@@ -305,25 +316,32 @@ type translateResponse struct {
 }
 
 type healthResponse struct {
-	Status     string   `json:"status"`
-	Backend    string   `json:"backend"`
-	Workers    int      `json:"workers"`
-	ModelsDir  string   `json:"models_dir"`
-	LocalPairs []string `json:"local_pairs,omitempty"`
+	Status      string   `json:"status"`
+	Backend     string   `json:"backend"`
+	Workers     int      `json:"workers"`
+	BatchSize   int      `json:"batch_size"`
+	MaxBatch    int      `json:"max_batch"`
+	BatchWaitMS float64  `json:"batch_wait_ms"`
+	ModelsDir   string   `json:"models_dir"`
+	LocalPairs  []string `json:"local_pairs,omitempty"`
 }
 
 type errorResponse struct {
 	Error string `json:"error"`
 }
 
-// runServer 启动纯 Go HTTP JSON 翻译服务，每个请求在独立 goroutine 中调用并发安全的 Engine。
+// runServer 启动纯 Go HTTP JSON 翻译服务，经由 DynamicBatcher 动态聚合高并发请求并调度至常驻 WorkerPool。
 // 请求体大小限制为 10 MiB，并配置 ReadHeaderTimeout 防止慢速头攻击。
-func runServer(addr string, cfg engine.Config) {
+func runServer(addr string, cfg engine.Config, maxBatch int, batchWait time.Duration) {
 	eng, err := engine.New(cfg)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error initializing engine: %v\n", err)
 		os.Exit(1)
 	}
+	defer eng.Close()
+
+	batcher := engine.NewDynamicBatcher(eng, maxBatch, batchWait)
+	defer batcher.Close()
 
 	mux := http.NewServeMux()
 
@@ -340,11 +358,14 @@ func runServer(addr string, cfg engine.Config) {
 			}
 		}
 		writeJSON(w, http.StatusOK, healthResponse{
-			Status:     "ok",
-			Backend:    eng.Backend().Name(),
-			Workers:    eng.Workers(),
-			ModelsDir:  cfg.ModelsDir,
-			LocalPairs: pairs,
+			Status:      "ok",
+			Backend:     eng.Backend().Name(),
+			Workers:     eng.Workers(),
+			BatchSize:   eng.BatchSize(),
+			MaxBatch:    batcher.MaxBatch(),
+			BatchWaitMS: float64(batcher.BatchWait().Microseconds()) / 1000.0,
+			ModelsDir:   cfg.ModelsDir,
+			LocalPairs:  pairs,
 		})
 	})
 
@@ -367,7 +388,7 @@ func runServer(addr string, cfg engine.Config) {
 			return
 		}
 
-		res, err := eng.Translate(req.From, req.To, req.Text)
+		res, err := batcher.Translate(req.From, req.To, req.Text)
 		if err != nil {
 			writeJSON(w, http.StatusBadRequest, errorResponse{Error: err.Error()})
 			return
@@ -396,8 +417,8 @@ func runServer(addr string, cfg engine.Config) {
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
-	fmt.Fprintf(os.Stderr, "bergamot-go server listening on %s (models_dir=%s, backend=%s, workers=%d, auto_download=%v)\n",
-		addr, cfg.ModelsDir, eng.Backend().Name(), eng.Workers(), cfg.AutoDownload)
+	fmt.Fprintf(os.Stderr, "bergamot-go server listening on %s (models_dir=%s, backend=%s, workers=%d, batch_size=%d, max_batch=%d, batch_wait=%v, auto_download=%v)\n",
+		addr, cfg.ModelsDir, eng.Backend().Name(), eng.Workers(), eng.BatchSize(), batcher.MaxBatch(), batcher.BatchWait(), cfg.AutoDownload)
 
 	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 		fmt.Fprintf(os.Stderr, "server error: %v\n", err)
