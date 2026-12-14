@@ -1175,3 +1175,1073 @@ ssru2_scalar:
 ssru2_done:
 	VZEROUPPER
 	RET
+
+// =============================================================================
+// v6 融合注意力内核（qktScale + pvAccum）与 SIMD LogSoftmax 辅助内核
+// =============================================================================
+// 注意：所有 AVX-512 内核仅使用纯 AVX-512F（Z0..Z16）与 VEX AVX/FMA（X0..X15/Y0..Y15），
+// 不依赖 AVX512VL/DQ，且所有函数退出前均执行 VZEROUPPER。
+
+// func qktScaleAVX512(scores, q, k *float32, seqLen, headDim, kStride int, scale float32)
+// 寄存器常驻 Q·K^T * scale：
+//   - headDim == 64: 将 q[0..63] 常驻 Z8..Z11（4 ZMM），整条 seqLen 循环零 q 重载
+//   - headDim == 48: 将 q[0..47] 常驻 Z8..Z10（3 ZMM），整条 seqLen 循环零 q 重载
+//   - 通用 headDim : 32/16 floats/iter + 标量尾
+TEXT ·qktScaleAVX512(SB), NOSPLIT, $0-52
+	MOVQ   scores+0(FP), DI
+	MOVQ   q+8(FP), SI
+	MOVQ   k+16(FP), R8
+	MOVQ   seqLen+24(FP), CX
+	MOVQ   headDim+32(FP), R10
+	MOVQ   kStride+40(FP), R9
+	VMOVSS scale+48(FP), X15
+
+	CMPQ CX, $0
+	JLE  qkt512_done
+	CMPQ R10, $0
+	JLE  qkt512_done
+
+	SHLQ $2, R9 // kStrideBytes = kStride * 4
+
+	CMPQ R10, $64
+	JE   qkt512_hd64
+	CMPQ R10, $48
+	JE   qkt512_hd48
+
+	// 通用 headDim 路径
+qkt512_gen_loop:
+	MOVQ   SI, AX
+	MOVQ   R8, BX
+	MOVQ   R10, DX
+	VPXORD Z0, Z0, Z0
+	VPXORD Z1, Z1, Z1
+
+	CMPQ DX, $32
+	JL   qkt512_gen_16
+
+qkt512_gen_32:
+	VMOVUPS     0(AX), Z2
+	VFMADD231PS 0(BX), Z2, Z0
+	VMOVUPS     64(AX), Z3
+	VFMADD231PS 64(BX), Z3, Z1
+	ADDQ        $128, AX
+	ADDQ        $128, BX
+	SUBQ        $32, DX
+	CMPQ        DX, $32
+	JGE         qkt512_gen_32
+
+	VADDPS Z1, Z0, Z0
+
+qkt512_gen_16:
+	CMPQ DX, $16
+	JL   qkt512_gen_reduce
+
+qkt512_gen_16_loop:
+	VMOVUPS     (AX), Z2
+	VFMADD231PS (BX), Z2, Z0
+	ADDQ        $64, AX
+	ADDQ        $64, BX
+	SUBQ        $16, DX
+	CMPQ        DX, $16
+	JGE         qkt512_gen_16_loop
+
+qkt512_gen_reduce:
+	VEXTRACTF64X4 $1, Z0, Y2
+	VADDPS        Y2, Y0, Y0
+	VEXTRACTF128  $1, Y0, X2
+	VADDPS        X2, X0, X0
+	VSHUFPS       $0x4E, X0, X0, X2
+	VADDPS        X2, X0, X0
+	VSHUFPS       $0xB1, X0, X0, X2
+	VADDSS        X2, X0, X0
+
+	CMPQ DX, $0
+	JLE  qkt512_gen_store
+
+qkt512_gen_scalar:
+	VMOVSS      (AX), X2
+	VFMADD231SS (BX), X2, X0
+	ADDQ        $4, AX
+	ADDQ        $4, BX
+	DECQ        DX
+	JNZ         qkt512_gen_scalar
+
+qkt512_gen_store:
+	VMULSS X15, X0, X0
+	VMOVSS X0, (DI)
+	ADDQ   R9, R8
+	ADDQ   $4, DI
+	DECQ   CX
+	JNZ    qkt512_gen_loop
+	JMP    qkt512_done
+
+	// 快速路径：headDim == 64 (4 ZMMs: Z8..Z11)
+qkt512_hd64:
+	VMOVUPS 0(SI), Z8
+	VMOVUPS 64(SI), Z9
+	VMOVUPS 128(SI), Z10
+	VMOVUPS 192(SI), Z11
+
+qkt512_hd64_loop:
+	VMULPS        0(R8), Z8, Z0
+	VMULPS        64(R8), Z9, Z1
+	VFMADD231PS   128(R8), Z10, Z0
+	VFMADD231PS   192(R8), Z11, Z1
+	VADDPS        Z1, Z0, Z0
+	VEXTRACTF64X4 $1, Z0, Y2
+	VADDPS        Y2, Y0, Y0
+	VEXTRACTF128  $1, Y0, X2
+	VADDPS        X2, X0, X0
+	VSHUFPS       $0x4E, X0, X0, X2
+	VADDPS        X2, X0, X0
+	VSHUFPS       $0xB1, X0, X0, X2
+	VADDSS        X2, X0, X0
+	VMULSS        X15, X0, X0
+	VMOVSS        X0, (DI)
+	ADDQ          R9, R8
+	ADDQ          $4, DI
+	DECQ          CX
+	JNZ           qkt512_hd64_loop
+	JMP           qkt512_done
+
+	// 快速路径：headDim == 48 (3 ZMMs: Z8..Z10)
+qkt512_hd48:
+	VMOVUPS 0(SI), Z8
+	VMOVUPS 64(SI), Z9
+	VMOVUPS 128(SI), Z10
+
+qkt512_hd48_loop:
+	VMULPS        0(R8), Z8, Z0
+	VMULPS        64(R8), Z9, Z1
+	VFMADD231PS   128(R8), Z10, Z0
+	VADDPS        Z1, Z0, Z0
+	VEXTRACTF64X4 $1, Z0, Y2
+	VADDPS        Y2, Y0, Y0
+	VEXTRACTF128  $1, Y0, X2
+	VADDPS        X2, X0, X0
+	VSHUFPS       $0x4E, X0, X0, X2
+	VADDPS        X2, X0, X0
+	VSHUFPS       $0xB1, X0, X0, X2
+	VADDSS        X2, X0, X0
+	VMULSS        X15, X0, X0
+	VMOVSS        X0, (DI)
+	ADDQ          R9, R8
+	ADDQ          $4, DI
+	DECQ          CX
+	JNZ           qkt512_hd48_loop
+
+qkt512_done:
+	VZEROUPPER
+	RET
+
+// func qktScaleAVX2(scores, q, k *float32, seqLen, headDim, kStride int, scale float32)
+// 寄存器常驻 Q·K^T * scale（AVX2 + FMA）：
+//   - headDim == 64: 将 q[0..63] 常驻 Y8..Y15（8 YMM），X7 保存 scale
+//   - headDim == 48: 将 q[0..47] 常驻 Y8..Y13（6 YMM），X7 保存 scale
+//   - 通用 headDim : 16/8 floats/iter + 标量尾
+TEXT ·qktScaleAVX2(SB), NOSPLIT, $0-52
+	MOVQ   scores+0(FP), DI
+	MOVQ   q+8(FP), SI
+	MOVQ   k+16(FP), R8
+	MOVQ   seqLen+24(FP), CX
+	MOVQ   headDim+32(FP), R10
+	MOVQ   kStride+40(FP), R9
+	VMOVSS scale+48(FP), X7
+
+	CMPQ CX, $0
+	JLE  qkt2_done
+	CMPQ R10, $0
+	JLE  qkt2_done
+
+	SHLQ $2, R9 // kStrideBytes = kStride * 4
+
+	CMPQ R10, $64
+	JE   qkt2_hd64
+	CMPQ R10, $48
+	JE   qkt2_hd48
+
+	// 通用 headDim 路径
+qkt2_gen_loop:
+	MOVQ   SI, AX
+	MOVQ   R8, BX
+	MOVQ   R10, DX
+	VXORPS Y0, Y0, Y0
+	VXORPS Y1, Y1, Y1
+
+	CMPQ DX, $16
+	JL   qkt2_gen_8
+
+qkt2_gen_16:
+	VMOVUPS     0(AX), Y2
+	VFMADD231PS 0(BX), Y2, Y0
+	VMOVUPS     32(AX), Y3
+	VFMADD231PS 32(BX), Y3, Y1
+	ADDQ        $64, AX
+	ADDQ        $64, BX
+	SUBQ        $16, DX
+	CMPQ        DX, $16
+	JGE         qkt2_gen_16
+
+	VADDPS Y1, Y0, Y0
+
+qkt2_gen_8:
+	CMPQ DX, $8
+	JL   qkt2_gen_reduce
+
+qkt2_gen_8_loop:
+	VMOVUPS     (AX), Y2
+	VFMADD231PS (BX), Y2, Y0
+	ADDQ        $32, AX
+	ADDQ        $32, BX
+	SUBQ        $8, DX
+	CMPQ        DX, $8
+	JGE         qkt2_gen_8_loop
+
+qkt2_gen_reduce:
+	VEXTRACTF128 $1, Y0, X4
+	VADDPS       X4, X0, X0
+	VSHUFPS      $0x4E, X0, X0, X4
+	VADDPS       X4, X0, X0
+	VSHUFPS      $0xB1, X0, X0, X4
+	VADDSS       X4, X0, X0
+
+	CMPQ DX, $0
+	JLE  qkt2_gen_store
+
+qkt2_gen_scalar:
+	VMOVSS      (AX), X2
+	VFMADD231SS (BX), X2, X0
+	ADDQ        $4, AX
+	ADDQ        $4, BX
+	DECQ        DX
+	JNZ         qkt2_gen_scalar
+
+qkt2_gen_store:
+	VMULSS X7, X0, X0
+	VMOVSS X0, (DI)
+	ADDQ   R9, R8
+	ADDQ   $4, DI
+	DECQ   CX
+	JNZ    qkt2_gen_loop
+	JMP    qkt2_done
+
+	// 快速路径：headDim == 64 (8 YMMs: Y8..Y15)
+qkt2_hd64:
+	VMOVUPS 0(SI), Y8
+	VMOVUPS 32(SI), Y9
+	VMOVUPS 64(SI), Y10
+	VMOVUPS 96(SI), Y11
+	VMOVUPS 128(SI), Y12
+	VMOVUPS 160(SI), Y13
+	VMOVUPS 192(SI), Y14
+	VMOVUPS 224(SI), Y15
+
+qkt2_hd64_loop:
+	VMULPS       0(R8), Y8, Y0
+	VMULPS       32(R8), Y9, Y1
+	VMULPS       64(R8), Y10, Y2
+	VMULPS       96(R8), Y11, Y3
+	VFMADD231PS  128(R8), Y12, Y0
+	VFMADD231PS  160(R8), Y13, Y1
+	VFMADD231PS  192(R8), Y14, Y2
+	VFMADD231PS  224(R8), Y15, Y3
+	VADDPS       Y1, Y0, Y0
+	VADDPS       Y3, Y2, Y2
+	VADDPS       Y2, Y0, Y0
+	VEXTRACTF128 $1, Y0, X4
+	VADDPS       X4, X0, X0
+	VSHUFPS      $0x4E, X0, X0, X4
+	VADDPS       X4, X0, X0
+	VSHUFPS      $0xB1, X0, X0, X4
+	VADDSS       X4, X0, X0
+	VMULSS       X7, X0, X0
+	VMOVSS       X0, (DI)
+	ADDQ         R9, R8
+	ADDQ         $4, DI
+	DECQ         CX
+	JNZ          qkt2_hd64_loop
+	JMP          qkt2_done
+
+	// 快速路径：headDim == 48 (6 YMMs: Y8..Y13)
+qkt2_hd48:
+	VMOVUPS 0(SI), Y8
+	VMOVUPS 32(SI), Y9
+	VMOVUPS 64(SI), Y10
+	VMOVUPS 96(SI), Y11
+	VMOVUPS 128(SI), Y12
+	VMOVUPS 160(SI), Y13
+
+qkt2_hd48_loop:
+	VMULPS       0(R8), Y8, Y0
+	VMULPS       32(R8), Y9, Y1
+	VMULPS       64(R8), Y10, Y2
+	VFMADD231PS  96(R8), Y11, Y0
+	VFMADD231PS  128(R8), Y12, Y1
+	VFMADD231PS  160(R8), Y13, Y2
+	VADDPS       Y1, Y0, Y0
+	VADDPS       Y2, Y0, Y0
+	VEXTRACTF128 $1, Y0, X4
+	VADDPS       X4, X0, X0
+	VSHUFPS      $0x4E, X0, X0, X4
+	VADDPS       X4, X0, X0
+	VSHUFPS      $0xB1, X0, X0, X4
+	VADDSS       X4, X0, X0
+	VMULSS       X7, X0, X0
+	VMOVSS       X0, (DI)
+	ADDQ         R9, R8
+	ADDQ         $4, DI
+	DECQ         CX
+	JNZ          qkt2_hd48_loop
+
+qkt2_done:
+	VZEROUPPER
+	RET
+
+// func pvAccumAVX512(out, scores, v *float32, seqLen, headDim, vStride int)
+// 寄存器常驻 P·V 加权累加（无需预清零 out）：
+//   - headDim == 64: Z0..Z3（4 ZMM）寄存器归零累加，循环结束一次性写回 out[0..63]
+//   - headDim == 48: Z0..Z2（3 ZMM）寄存器归零累加，循环结束一次性写回 out[0..47]
+//   - 通用 headDim : t=0 直接写 scores[0]*v[0]，t>=1 原位 FMA 累加
+TEXT ·pvAccumAVX512(SB), NOSPLIT, $0-48
+	MOVQ out+0(FP), DI
+	MOVQ scores+8(FP), SI
+	MOVQ v+16(FP), R8
+	MOVQ seqLen+24(FP), CX
+	MOVQ headDim+32(FP), R10
+	MOVQ vStride+40(FP), R9
+
+	CMPQ CX, $0
+	JLE  pv512_done
+	CMPQ R10, $0
+	JLE  pv512_done
+
+	SHLQ $2, R9 // vStrideBytes = vStride * 4
+
+	CMPQ R10, $64
+	JE   pv512_hd64
+	CMPQ R10, $48
+	JE   pv512_hd48
+
+	// 通用 headDim 路径：t=0 直接覆盖 out[:headDim]，免去 memclr
+	VBROADCASTSS (SI), Z4
+	MOVQ         DI, AX
+	MOVQ         R8, BX
+	MOVQ         R10, DX
+
+	CMPQ DX, $16
+	JL   pv512_gen_init_scalar_check
+
+pv512_gen_init_16:
+	VMULPS  (BX), Z4, Z0
+	VMOVUPS Z0, (AX)
+	ADDQ    $64, AX
+	ADDQ    $64, BX
+	SUBQ    $16, DX
+	CMPQ    DX, $16
+	JGE     pv512_gen_init_16
+
+pv512_gen_init_scalar_check:
+	CMPQ DX, $0
+	JLE  pv512_gen_next
+
+pv512_gen_init_scalar:
+	VMULSS (BX), X4, X0
+	VMOVSS X0, (AX)
+	ADDQ   $4, AX
+	ADDQ   $4, BX
+	DECQ   DX
+	JNZ    pv512_gen_init_scalar
+
+pv512_gen_next:
+	ADDQ R9, R8
+	ADDQ $4, SI
+	DECQ CX
+	JZ   pv512_done
+
+pv512_gen_accum_loop:
+	VBROADCASTSS (SI), Z4
+	MOVQ         DI, AX
+	MOVQ         R8, BX
+	MOVQ         R10, DX
+
+	CMPQ DX, $16
+	JL   pv512_gen_accum_scalar_check
+
+pv512_gen_accum_16:
+	VMOVUPS     (AX), Z0
+	VFMADD231PS (BX), Z4, Z0
+	VMOVUPS     Z0, (AX)
+	ADDQ        $64, AX
+	ADDQ        $64, BX
+	SUBQ        $16, DX
+	CMPQ        DX, $16
+	JGE         pv512_gen_accum_16
+
+pv512_gen_accum_scalar_check:
+	CMPQ DX, $0
+	JLE  pv512_gen_accum_next
+
+pv512_gen_accum_scalar:
+	VMOVSS      (AX), X0
+	VFMADD231SS (BX), X4, X0
+	VMOVSS      X0, (AX)
+	ADDQ        $4, AX
+	ADDQ        $4, BX
+	DECQ        DX
+	JNZ         pv512_gen_accum_scalar
+
+pv512_gen_accum_next:
+	ADDQ R9, R8
+	ADDQ $4, SI
+	DECQ CX
+	JNZ  pv512_gen_accum_loop
+	JMP  pv512_done
+
+	// 快速路径：headDim == 64 (4 ZMMs: Z0..Z3)
+pv512_hd64:
+	VPXORD Z0, Z0, Z0
+	VPXORD Z1, Z1, Z1
+	VPXORD Z2, Z2, Z2
+	VPXORD Z3, Z3, Z3
+
+pv512_hd64_loop:
+	VBROADCASTSS (SI), Z4
+	VFMADD231PS  0(R8), Z4, Z0
+	VFMADD231PS  64(R8), Z4, Z1
+	VFMADD231PS  128(R8), Z4, Z2
+	VFMADD231PS  192(R8), Z4, Z3
+	ADDQ         R9, R8
+	ADDQ         $4, SI
+	DECQ         CX
+	JNZ          pv512_hd64_loop
+
+	VMOVUPS Z0, 0(DI)
+	VMOVUPS Z1, 64(DI)
+	VMOVUPS Z2, 128(DI)
+	VMOVUPS Z3, 192(DI)
+	JMP     pv512_done
+
+	// 快速路径：headDim == 48 (3 ZMMs: Z0..Z2)
+pv512_hd48:
+	VPXORD Z0, Z0, Z0
+	VPXORD Z1, Z1, Z1
+	VPXORD Z2, Z2, Z2
+
+pv512_hd48_loop:
+	VBROADCASTSS (SI), Z4
+	VFMADD231PS  0(R8), Z4, Z0
+	VFMADD231PS  64(R8), Z4, Z1
+	VFMADD231PS  128(R8), Z4, Z2
+	ADDQ         R9, R8
+	ADDQ         $4, SI
+	DECQ         CX
+	JNZ          pv512_hd48_loop
+
+	VMOVUPS Z0, 0(DI)
+	VMOVUPS Z1, 64(DI)
+	VMOVUPS Z2, 128(DI)
+
+pv512_done:
+	VZEROUPPER
+	RET
+
+// func pvAccumAVX2(out, scores, v *float32, seqLen, headDim, vStride int)
+// 寄存器常驻 P·V 加权累加（AVX2 + FMA，无需预清零 out）：
+//   - headDim == 64: Y0..Y7（8 YMM）寄存器归零累加，循环结束一次性写回 out[0..63]
+//   - headDim == 48: Y0..Y5（6 YMM）寄存器归零累加，循环结束一次性写回 out[0..47]
+//   - 通用 headDim : t=0 直接写 scores[0]*v[0]，t>=1 原位 FMA 累加
+TEXT ·pvAccumAVX2(SB), NOSPLIT, $0-48
+	MOVQ out+0(FP), DI
+	MOVQ scores+8(FP), SI
+	MOVQ v+16(FP), R8
+	MOVQ seqLen+24(FP), CX
+	MOVQ headDim+32(FP), R10
+	MOVQ vStride+40(FP), R9
+
+	CMPQ CX, $0
+	JLE  pv2_done
+	CMPQ R10, $0
+	JLE  pv2_done
+
+	SHLQ $2, R9 // vStrideBytes = vStride * 4
+
+	CMPQ R10, $64
+	JE   pv2_hd64
+	CMPQ R10, $48
+	JE   pv2_hd48
+
+	// 通用 headDim 路径：t=0 直接覆盖 out[:headDim]，免去 memclr
+	VBROADCASTSS (SI), Y8
+	MOVQ         DI, AX
+	MOVQ         R8, BX
+	MOVQ         R10, DX
+
+	CMPQ DX, $8
+	JL   pv2_gen_init_scalar_check
+
+pv2_gen_init_8:
+	VMULPS  (BX), Y8, Y0
+	VMOVUPS Y0, (AX)
+	ADDQ    $32, AX
+	ADDQ    $32, BX
+	SUBQ    $8, DX
+	CMPQ    DX, $8
+	JGE     pv2_gen_init_8
+
+pv2_gen_init_scalar_check:
+	CMPQ DX, $0
+	JLE  pv2_gen_next
+
+pv2_gen_init_scalar:
+	VMULSS (BX), X8, X0
+	VMOVSS X0, (AX)
+	ADDQ   $4, AX
+	ADDQ   $4, BX
+	DECQ   DX
+	JNZ    pv2_gen_init_scalar
+
+pv2_gen_next:
+	ADDQ R9, R8
+	ADDQ $4, SI
+	DECQ CX
+	JZ   pv2_done
+
+pv2_gen_accum_loop:
+	VBROADCASTSS (SI), Y8
+	MOVQ         DI, AX
+	MOVQ         R8, BX
+	MOVQ         R10, DX
+
+	CMPQ DX, $8
+	JL   pv2_gen_accum_scalar_check
+
+pv2_gen_accum_8:
+	VMOVUPS     (AX), Y0
+	VFMADD231PS (BX), Y8, Y0
+	VMOVUPS     Y0, (AX)
+	ADDQ        $32, AX
+	ADDQ        $32, BX
+	SUBQ        $8, DX
+	CMPQ        DX, $8
+	JGE         pv2_gen_accum_8
+
+pv2_gen_accum_scalar_check:
+	CMPQ DX, $0
+	JLE  pv2_gen_accum_next
+
+pv2_gen_accum_scalar:
+	VMOVSS      (AX), X0
+	VFMADD231SS (BX), X8, X0
+	VMOVSS      X0, (AX)
+	ADDQ        $4, AX
+	ADDQ        $4, BX
+	DECQ        DX
+	JNZ         pv2_gen_accum_scalar
+
+pv2_gen_accum_next:
+	ADDQ R9, R8
+	ADDQ $4, SI
+	DECQ CX
+	JNZ  pv2_gen_accum_loop
+	JMP  pv2_done
+
+	// 快速路径：headDim == 64 (8 YMMs: Y0..Y7)
+pv2_hd64:
+	VXORPS Y0, Y0, Y0
+	VXORPS Y1, Y1, Y1
+	VXORPS Y2, Y2, Y2
+	VXORPS Y3, Y3, Y3
+	VXORPS Y4, Y4, Y4
+	VXORPS Y5, Y5, Y5
+	VXORPS Y6, Y6, Y6
+	VXORPS Y7, Y7, Y7
+
+pv2_hd64_loop:
+	VBROADCASTSS (SI), Y8
+	VFMADD231PS  0(R8), Y8, Y0
+	VFMADD231PS  32(R8), Y8, Y1
+	VFMADD231PS  64(R8), Y8, Y2
+	VFMADD231PS  96(R8), Y8, Y3
+	VFMADD231PS  128(R8), Y8, Y4
+	VFMADD231PS  160(R8), Y8, Y5
+	VFMADD231PS  192(R8), Y8, Y6
+	VFMADD231PS  224(R8), Y8, Y7
+	ADDQ         R9, R8
+	ADDQ         $4, SI
+	DECQ         CX
+	JNZ          pv2_hd64_loop
+
+	VMOVUPS Y0, 0(DI)
+	VMOVUPS Y1, 32(DI)
+	VMOVUPS Y2, 64(DI)
+	VMOVUPS Y3, 96(DI)
+	VMOVUPS Y4, 128(DI)
+	VMOVUPS Y5, 160(DI)
+	VMOVUPS Y6, 192(DI)
+	VMOVUPS Y7, 224(DI)
+	JMP     pv2_done
+
+	// 快速路径：headDim == 48 (6 YMMs: Y0..Y5)
+pv2_hd48:
+	VXORPS Y0, Y0, Y0
+	VXORPS Y1, Y1, Y1
+	VXORPS Y2, Y2, Y2
+	VXORPS Y3, Y3, Y3
+	VXORPS Y4, Y4, Y4
+	VXORPS Y5, Y5, Y5
+
+pv2_hd48_loop:
+	VBROADCASTSS (SI), Y8
+	VFMADD231PS  0(R8), Y8, Y0
+	VFMADD231PS  32(R8), Y8, Y1
+	VFMADD231PS  64(R8), Y8, Y2
+	VFMADD231PS  96(R8), Y8, Y3
+	VFMADD231PS  128(R8), Y8, Y4
+	VFMADD231PS  160(R8), Y8, Y5
+	ADDQ         R9, R8
+	ADDQ         $4, SI
+	DECQ         CX
+	JNZ          pv2_hd48_loop
+
+	VMOVUPS Y0, 0(DI)
+	VMOVUPS Y1, 32(DI)
+	VMOVUPS Y2, 64(DI)
+	VMOVUPS Y3, 96(DI)
+	VMOVUPS Y4, 128(DI)
+	VMOVUPS Y5, 160(DI)
+
+pv2_done:
+	VZEROUPPER
+	RET
+
+// func maxAndSumExpAVX512(x *float32, n int) (maxVal, sumExp float32)
+// AVX-512F 两遍只读规约：
+//   Pass 1: 4 路展开 64/16 floats/iter 归约最大值 maxVal
+//   Pass 2: 16 floats/iter 计算 sum(exp(x - maxVal))，不写回 exp，避免无谓内存写入
+TEXT ·maxAndSumExpAVX512(SB), NOSPLIT, $0-24
+	MOVQ x+0(FP), R11
+	MOVQ n+8(FP), R10
+
+	CMPQ R10, $0
+	JLE  mse512_zero
+
+	// ==================== Pass 1: 最大值归约 ====================
+	VBROADCASTSS (R11), Z0
+	MOVQ         R11, SI
+	MOVQ         R10, CX
+
+	CMPQ CX, $64
+	JL   mse512_max_16_check
+
+	VMOVAPS Z0, Z1
+	VMOVAPS Z0, Z2
+	VMOVAPS Z0, Z3
+
+mse512_max_64:
+	VMAXPS 0(SI), Z0, Z0
+	VMAXPS 64(SI), Z1, Z1
+	VMAXPS 128(SI), Z2, Z2
+	VMAXPS 192(SI), Z3, Z3
+	ADDQ   $256, SI
+	SUBQ   $64, CX
+	CMPQ   CX, $64
+	JGE    mse512_max_64
+
+	VMAXPS Z1, Z0, Z0
+	VMAXPS Z3, Z2, Z2
+	VMAXPS Z2, Z0, Z0
+
+mse512_max_16_check:
+	CMPQ CX, $16
+	JL   mse512_max_reduce
+
+mse512_max_16:
+	VMAXPS (SI), Z0, Z0
+	ADDQ   $64, SI
+	SUBQ   $16, CX
+	CMPQ   CX, $16
+	JGE    mse512_max_16
+
+mse512_max_reduce:
+	VEXTRACTF64X4 $1, Z0, Y1
+	VMAXPS        Y1, Y0, Y0
+	VEXTRACTF128  $1, Y0, X1
+	VMAXPS        X1, X0, X0
+	VSHUFPS       $0x4E, X0, X0, X1
+	VMAXPS        X1, X0, X0
+	VSHUFPS       $0xB1, X0, X0, X1
+	VMAXPS        X1, X0, X0
+
+	CMPQ CX, $0
+	JLE  mse512_max_done
+
+mse512_max_scalar:
+	VMAXSS (SI), X0, X0
+	ADDQ   $4, SI
+	DECQ   CX
+	JNZ    mse512_max_scalar
+
+mse512_max_done:
+	VMOVSS       X0, maxVal+16(FP)
+	VBROADCASTSS X0, Z5
+
+	// ==================== Pass 2: sum(exp(x - maxVal)) ====================
+	VPXORD       Z6, Z6, Z6
+	VBROADCASTSS exp_consts<>+0(SB), Z7   // -88.0
+	VBROADCASTSS exp_consts<>+8(SB), Z8   // log2e
+	VBROADCASTSS exp_consts<>+12(SB), Z9  // ln2_hi
+	VBROADCASTSS exp_consts<>+16(SB), Z10 // ln2_lo
+	VBROADCASTSS exp_consts<>+20(SB), Z11 // c5
+	VBROADCASTSS exp_consts<>+24(SB), Z12 // c4
+	VBROADCASTSS exp_consts<>+28(SB), Z13 // c3
+	VBROADCASTSS exp_consts<>+32(SB), Z14 // c2
+	VBROADCASTSS exp_consts<>+36(SB), Z15 // 1.0
+	VPBROADCASTD exp_consts<>+40(SB), Z16 // 127
+
+	MOVQ R11, SI
+	MOVQ R10, CX
+
+	CMPQ CX, $16
+	JL   mse512_exp_scalar_check
+
+mse512_exp_16:
+	VMOVUPS      (SI), Z0
+	VSUBPS       Z5, Z0, Z0         // d = x - maxVal (<= 0)
+	VMAXPS       Z7, Z0, Z0         // d = max(d, -88.0)
+	VMULPS       Z8, Z0, Z1         // z = d * log2e
+	VRNDSCALEPS  $0, Z1, Z1         // fn = round(z)
+	VFNMADD231PS Z9, Z1, Z0         // r = d - fn * ln2_hi
+	VFNMADD231PS Z10, Z1, Z0        // r = r - fn * ln2_lo
+	VMOVAPS      Z11, Z2            // p = c5
+	VFMADD213PS  Z12, Z0, Z2        // p = p*r + c4
+	VFMADD213PS  Z13, Z0, Z2        // p = p*r + c3
+	VFMADD213PS  Z14, Z0, Z2        // p = p*r + c2
+	VFMADD213PS  Z15, Z0, Z2        // p = p*r + 1.0
+	VFMADD213PS  Z15, Z0, Z2        // p = p*r + 1.0
+	VCVTPS2DQ    Z1, Z1             // n = int32(fn)
+	VPADDD       Z16, Z1, Z1        // n + 127
+	VPSLLD       $23, Z1, Z1        // 2^n
+	VFMADD231PS  Z1, Z2, Z6         // sum += p * 2^n (不写回内存)
+	ADDQ         $64, SI
+	SUBQ         $16, CX
+	CMPQ         CX, $16
+	JGE          mse512_exp_16
+
+	VEXTRACTF64X4 $1, Z6, Y1
+	VADDPS        Y1, Y6, Y6
+	VEXTRACTF128  $1, Y6, X1
+	VADDPS        X1, X6, X6
+	VSHUFPS       $0x4E, X6, X6, X1
+	VADDPS        X1, X6, X6
+	VSHUFPS       $0xB1, X6, X6, X1
+	VADDSS        X1, X6, X6
+
+mse512_exp_scalar_check:
+	CMPQ CX, $0
+	JLE  mse512_exp_done
+
+mse512_exp_scalar:
+	VMOVSS       (SI), X0
+	VSUBSS       X5, X0, X0
+	VMAXSS       X7, X0, X0
+	VMULSS       X8, X0, X1
+	VROUNDSS     $0, X1, X1, X1
+	VFNMADD231SS X9, X1, X0
+	VFNMADD231SS X10, X1, X0
+	VMOVAPS      X11, X2
+	VFMADD213SS  X12, X0, X2
+	VFMADD213SS  X13, X0, X2
+	VFMADD213SS  X14, X0, X2
+	VFMADD213SS  X15, X0, X2
+	VFMADD213SS  X15, X0, X2
+	VCVTSS2SI    X1, AX
+	ADDL         $127, AX
+	SHLL         $23, AX
+	VMOVD        AX, X1
+	VFMADD231SS  X1, X2, X6
+	ADDQ         $4, SI
+	DECQ         CX
+	JNZ          mse512_exp_scalar
+
+mse512_exp_done:
+	VMOVSS X6, sumExp+20(FP)
+	VZEROUPPER
+	RET
+
+mse512_zero:
+	VXORPS X0, X0, X0
+	VMOVSS X0, maxVal+16(FP)
+	VMOVSS X0, sumExp+20(FP)
+	VZEROUPPER
+	RET
+
+// func maxAndSumExpAVX2(x *float32, n int) (maxVal, sumExp float32)
+// AVX2+FMA 两遍只读规约：
+//   Pass 1: 4 路展开 32/8 floats/iter 归约最大值 maxVal
+//   Pass 2: 8 floats/iter 计算 sum(exp(x - maxVal))，不写回 exp
+TEXT ·maxAndSumExpAVX2(SB), NOSPLIT, $0-24
+	MOVQ x+0(FP), R11
+	MOVQ n+8(FP), R10
+
+	CMPQ R10, $0
+	JLE  mse2_zero
+
+	// ==================== Pass 1: 最大值归约 ====================
+	VBROADCASTSS (R11), Y0
+	MOVQ         R11, SI
+	MOVQ         R10, CX
+
+	CMPQ CX, $32
+	JL   mse2_max_8_check
+
+	VMOVAPS Y0, Y1
+	VMOVAPS Y0, Y2
+	VMOVAPS Y0, Y3
+
+mse2_max_32:
+	VMAXPS 0(SI), Y0, Y0
+	VMAXPS 32(SI), Y1, Y1
+	VMAXPS 64(SI), Y2, Y2
+	VMAXPS 96(SI), Y3, Y3
+	ADDQ   $128, SI
+	SUBQ   $32, CX
+	CMPQ   CX, $32
+	JGE    mse2_max_32
+
+	VMAXPS Y1, Y0, Y0
+	VMAXPS Y3, Y2, Y2
+	VMAXPS Y2, Y0, Y0
+
+mse2_max_8_check:
+	CMPQ CX, $8
+	JL   mse2_max_reduce
+
+mse2_max_8:
+	VMAXPS (SI), Y0, Y0
+	ADDQ   $32, SI
+	SUBQ   $8, CX
+	CMPQ   CX, $8
+	JGE    mse2_max_8
+
+mse2_max_reduce:
+	VEXTRACTF128 $1, Y0, X1
+	VMAXPS       X1, X0, X0
+	VSHUFPS      $0x4E, X0, X0, X1
+	VMAXPS       X1, X0, X0
+	VSHUFPS      $0xB1, X0, X0, X1
+	VMAXPS       X1, X0, X0
+
+	CMPQ CX, $0
+	JLE  mse2_max_done
+
+mse2_max_scalar:
+	VMAXSS (SI), X0, X0
+	ADDQ   $4, SI
+	DECQ   CX
+	JNZ    mse2_max_scalar
+
+mse2_max_done:
+	VMOVSS       X0, maxVal+16(FP)
+	VBROADCASTSS X0, Y4
+
+	// ==================== Pass 2: sum(exp(x - maxVal)) ====================
+	VXORPS       Y3, Y3, Y3
+	VBROADCASTSS exp_consts<>+0(SB), Y5   // -88.0
+	VBROADCASTSS exp_consts<>+8(SB), Y6   // log2e
+	VBROADCASTSS exp_consts<>+12(SB), Y7  // ln2_hi
+	VBROADCASTSS exp_consts<>+16(SB), Y8  // ln2_lo
+	VBROADCASTSS exp_consts<>+20(SB), Y9  // c5
+	VBROADCASTSS exp_consts<>+24(SB), Y10 // c4
+	VBROADCASTSS exp_consts<>+28(SB), Y11 // c3
+	VBROADCASTSS exp_consts<>+32(SB), Y12 // c2
+	VBROADCASTSS exp_consts<>+36(SB), Y13 // 1.0
+	VPBROADCASTD exp_consts<>+40(SB), Y14 // 127
+
+	MOVQ R11, SI
+	MOVQ R10, CX
+
+	CMPQ CX, $8
+	JL   mse2_exp_scalar_check
+
+mse2_exp_8:
+	VMOVUPS      (SI), Y0
+	VSUBPS       Y4, Y0, Y0         // d = x - maxVal (<= 0)
+	VMAXPS       Y5, Y0, Y0         // d = max(d, -88.0)
+	VMULPS       Y6, Y0, Y1         // z = d * log2e
+	VROUNDPS     $0, Y1, Y1         // fn = round(z)
+	VFNMADD231PS Y7, Y1, Y0         // r = d - fn * ln2_hi
+	VFNMADD231PS Y8, Y1, Y0         // r = r - fn * ln2_lo
+	VMOVAPS      Y9, Y2             // p = c5
+	VFMADD213PS  Y10, Y0, Y2        // p = p*r + c4
+	VFMADD213PS  Y11, Y0, Y2        // p = p*r + c3
+	VFMADD213PS  Y12, Y0, Y2        // p = p*r + c2
+	VFMADD213PS  Y13, Y0, Y2        // p = p*r + 1.0
+	VFMADD213PS  Y13, Y0, Y2        // p = p*r + 1.0
+	VCVTPS2DQ    Y1, Y1             // n = int32(fn)
+	VPADDD       Y14, Y1, Y1        // n + 127
+	VPSLLD       $23, Y1, Y1        // 2^n
+	VFMADD231PS  Y1, Y2, Y3         // sum += p * 2^n (不写回内存)
+	ADDQ         $32, SI
+	SUBQ         $8, CX
+	CMPQ         CX, $8
+	JGE          mse2_exp_8
+
+	VEXTRACTF128 $1, Y3, X1
+	VADDPS       X1, X3, X3
+	VSHUFPS      $0x4E, X3, X3, X1
+	VADDPS       X1, X3, X3
+	VSHUFPS      $0xB1, X3, X3, X1
+	VADDSS       X1, X3, X3
+
+mse2_exp_scalar_check:
+	CMPQ CX, $0
+	JLE  mse2_exp_done
+
+mse2_exp_scalar:
+	VMOVSS       (SI), X0
+	VSUBSS       X4, X0, X0
+	VMAXSS       X5, X0, X0
+	VMULSS       X6, X0, X1
+	VROUNDSS     $0, X1, X1, X1
+	VFNMADD231SS X7, X1, X0
+	VFNMADD231SS X8, X1, X0
+	VMOVAPS      X9, X2
+	VFMADD213SS  X10, X0, X2
+	VFMADD213SS  X11, X0, X2
+	VFMADD213SS  X12, X0, X2
+	VFMADD213SS  X13, X0, X2
+	VFMADD213SS  X13, X0, X2
+	VCVTSS2SI    X1, AX
+	ADDL         $127, AX
+	SHLL         $23, AX
+	VMOVD        AX, X1
+	VFMADD231SS  X1, X2, X3
+	ADDQ         $4, SI
+	DECQ         CX
+	JNZ          mse2_exp_scalar
+
+mse2_exp_done:
+	VMOVSS X3, sumExp+20(FP)
+	VZEROUPPER
+	RET
+
+mse2_zero:
+	VXORPS X0, X0, X0
+	VMOVSS X0, maxVal+16(FP)
+	VMOVSS X0, sumExp+20(FP)
+	VZEROUPPER
+	RET
+
+// func subScalarAVX512(x *float32, n int, c float32)
+// AVX-512F 原位减标量：x[i] -= c（64/16 floats/iter + 标量尾）
+TEXT ·subScalarAVX512(SB), NOSPLIT, $0-20
+	MOVQ         x+0(FP), SI
+	MOVQ         n+8(FP), CX
+	VBROADCASTSS c+16(FP), Z5
+
+	CMPQ CX, $64
+	JL   sub512_16
+
+sub512_64:
+	VMOVUPS 0(SI), Z0
+	VSUBPS  Z5, Z0, Z0
+	VMOVUPS Z0, 0(SI)
+	VMOVUPS 64(SI), Z1
+	VSUBPS  Z5, Z1, Z1
+	VMOVUPS Z1, 64(SI)
+	VMOVUPS 128(SI), Z2
+	VSUBPS  Z5, Z2, Z2
+	VMOVUPS Z2, 128(SI)
+	VMOVUPS 192(SI), Z3
+	VSUBPS  Z5, Z3, Z3
+	VMOVUPS Z3, 192(SI)
+	ADDQ    $256, SI
+	SUBQ    $64, CX
+	CMPQ    CX, $64
+	JGE     sub512_64
+
+sub512_16:
+	CMPQ CX, $16
+	JL   sub512_scalar_check
+
+sub512_16_loop:
+	VMOVUPS (SI), Z0
+	VSUBPS  Z5, Z0, Z0
+	VMOVUPS Z0, (SI)
+	ADDQ    $64, SI
+	SUBQ    $16, CX
+	CMPQ    CX, $16
+	JGE     sub512_16_loop
+
+sub512_scalar_check:
+	CMPQ CX, $0
+	JLE  sub512_done
+
+sub512_scalar:
+	VMOVSS (SI), X0
+	VSUBSS X5, X0, X0
+	VMOVSS X0, (SI)
+	ADDQ   $4, SI
+	DECQ   CX
+	JNZ    sub512_scalar
+
+sub512_done:
+	VZEROUPPER
+	RET
+
+// func subScalarAVX2(x *float32, n int, c float32)
+// AVX2 原位减标量：x[i] -= c（32/8 floats/iter + 标量尾）
+TEXT ·subScalarAVX2(SB), NOSPLIT, $0-20
+	MOVQ         x+0(FP), SI
+	MOVQ         n+8(FP), CX
+	VBROADCASTSS c+16(FP), Y5
+
+	CMPQ CX, $32
+	JL   sub2_8
+
+sub2_32:
+	VMOVUPS 0(SI), Y0
+	VSUBPS  Y5, Y0, Y0
+	VMOVUPS Y0, 0(SI)
+	VMOVUPS 32(SI), Y1
+	VSUBPS  Y5, Y1, Y1
+	VMOVUPS Y1, 32(SI)
+	VMOVUPS 64(SI), Y2
+	VSUBPS  Y5, Y2, Y2
+	VMOVUPS Y2, 64(SI)
+	VMOVUPS 96(SI), Y3
+	VSUBPS  Y5, Y3, Y3
+	VMOVUPS Y3, 96(SI)
+	ADDQ    $128, SI
+	SUBQ    $32, CX
+	CMPQ    CX, $32
+	JGE     sub2_32
+
+sub2_8:
+	CMPQ CX, $8
+	JL   sub2_scalar_check
+
+sub2_8_loop:
+	VMOVUPS (SI), Y0
+	VSUBPS  Y5, Y0, Y0
+	VMOVUPS Y0, (SI)
+	ADDQ    $32, SI
+	SUBQ    $8, CX
+	CMPQ    CX, $8
+	JGE     sub2_8_loop
+
+sub2_scalar_check:
+	CMPQ CX, $0
+	JLE  sub2_done
+
+sub2_scalar:
+	VMOVSS (SI), X0
+	VSUBSS X5, X0, X0
+	VMOVSS X0, (SI)
+	ADDQ   $4, SI
+	DECQ   CX
+	JNZ    sub2_scalar
+
+sub2_done:
+	VZEROUPPER
+	RET
