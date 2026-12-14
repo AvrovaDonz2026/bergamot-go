@@ -52,6 +52,16 @@ jobs:
           bash scripts/download_model.sh model_data/zh-Hans-en zh-Hans-en
       - name: Run full suite with real models
         run: go test ./...
+      - name: Benchmark translation and SIMD kernels
+        if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/heads/bench/')
+        env:
+          GOMAXPROCS: '1'
+        run: |
+          go version
+          lscpu
+          go test -v -run '^TestDispatchAndSelectBackend$' ./internal/kernels
+          go test -run '^$' -bench '^BenchmarkTranslateEnDe' -benchmem -count=5 ./internal/model
+          go test -run '^$' -bench '^Benchmark(MatMulI8(Shortlist)?|DotF32|QuantizeF32)$' -benchtime=300ms -benchmem -count=5 ./internal/kernels
 
   arm64-qemu:
     name: Linux arm64 (QEMU)

@@ -528,6 +528,8 @@ func TestOps(t *testing.T) {
 	}
 }
 
+var benchmarkBackends = []string{"generic", "avx2", "avx512", "neon-base", "neon", "i8mm"}
+
 func BenchmarkMatMulI8(b *testing.B) {
 	shapes := []struct {
 		name    string
@@ -551,7 +553,7 @@ func BenchmarkMatMulI8(b *testing.B) {
 		bias := make([]float32, sh.N)
 		kPadded := pad64(sh.K)
 
-		for _, name := range []string{"generic", "avx2", "avx512", "neon"} {
+		for _, name := range benchmarkBackends {
 			bk, err := SelectBackend(name)
 			if err != nil {
 				continue
@@ -590,7 +592,7 @@ func BenchmarkMatMulI8Shortlist(b *testing.B) {
 	}
 	kPadded := pad64(K)
 
-	for _, name := range []string{"generic", "avx2", "avx512", "neon"} {
+	for _, name := range benchmarkBackends {
 		bk, err := SelectBackend(name)
 		if err != nil {
 			continue
@@ -858,7 +860,7 @@ func BenchmarkQuantizeF32(b *testing.B) {
 		}
 		kPadded := pad64(sh.K)
 
-		for _, name := range []string{"generic", "avx2", "avx512", "neon"} {
+		for _, name := range benchmarkBackends {
 			bk, err := SelectBackend(name)
 			if err != nil {
 				continue
