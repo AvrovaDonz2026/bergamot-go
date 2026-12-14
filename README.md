@@ -52,6 +52,10 @@ bergamot-go/
     └── test_arm64_qemu.sh    # QEMU ARM64 三级 ISA 自动测试与端到端冒烟脚本
 ```
 
+## 构建与打包
+
+发布归档的构建方式和 CI 上传说明见 [BUILD.md](BUILD.md)。
+
 ## 快速开始
 
 ### 1. 纯 Go 静态编译 / 交叉编译
