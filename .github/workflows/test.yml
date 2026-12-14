@@ -4,6 +4,10 @@ on:
   push:
   pull_request:
   workflow_dispatch:
+    inputs:
+      baseline:
+        description: Optional Git ref to benchmark on the same runner
+        type: string
 
 permissions:
   contents: read
@@ -52,16 +56,21 @@ jobs:
           bash scripts/download_model.sh model_data/zh-Hans-en zh-Hans-en
       - name: Run full suite with real models
         run: go test ./...
+      - name: Check out benchmark baseline
+        if: inputs.baseline || (startsWith(github.ref, 'refs/heads/bench/') && !github.event.created)
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.baseline || github.event.before }}
+          path: .baseline
+          persist-credentials: false
       - name: Benchmark translation and SIMD kernels
         if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/heads/bench/')
         env:
-          GOMAXPROCS: '1'
+          BERGAMOT_TEST_MODELS: ${{ github.workspace }}/model_data
         run: |
           go version
           lscpu
-          go test -v -run '^TestDispatchAndSelectBackend$' ./internal/kernels
-          go test -run '^$' -bench '^BenchmarkTranslateEnDe' -benchmem -count=5 ./internal/model
-          go test -run '^$' -bench '^Benchmark(MatMulI8(Shortlist)?|DotF32|QuantizeF32)$' -benchtime=300ms -benchmem -count=5 ./internal/kernels
+          bash scripts/benchmark.sh
 
   arm64-qemu:
     name: Linux arm64 (QEMU)
