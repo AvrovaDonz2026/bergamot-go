@@ -52,6 +52,38 @@ bergamot-go/
     └── test_arm64_qemu.sh    # QEMU ARM64 三级 ISA 自动测试与端到端冒烟脚本
 ```
 
+## 作为 Go 库使用
+
+在 Go 1.24.1 或更高版本的项目中运行 `go get github.com/AvrovaDonz2026/bergamot-go@main`。包名为 `bergamot`，支持 `CGO_ENABLED=0`，无需安装 C 库。
+
+```go
+package main
+
+import (
+	"fmt"
+	"log"
+
+	"github.com/AvrovaDonz2026/bergamot-go"
+)
+
+func main() {
+	eng, err := bergamot.New(bergamot.Config{ModelsDir: "./model_data", AutoDownload: true})
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer eng.Close()
+
+	result, err := eng.Translate("en", "de", "Hello, world!")
+	if err != nil {
+		log.Print(err)
+		return
+	}
+	fmt.Println(result.Text)
+}
+```
+
+模型按需加载并缓存。离线使用时将模型放在 `./model_data` 下，省略 `AutoDownload` 即可。多个 goroutine 可以复用同一个引擎。`eng.TranslateBatch("en", "de", []string{"Hello!", "Good morning."})` 按输入顺序返回 `[]*bergamot.Result` 和错误。所有翻译结束后再调用 `Close()`。
+
 ## 构建与打包
 
 Build 工作流分别提供 Linux AMD64 和 ARM64 的命令行程序与 C 库。库包含 `libbergamot.so`、`libbergamot.a`、`libbergamot.h` 和 C 示例。构建、链接和模型目录设置见 [BUILD.md](BUILD.md)。

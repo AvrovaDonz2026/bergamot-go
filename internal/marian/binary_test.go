@@ -4,7 +4,7 @@ import (
 	"math"
 	"testing"
 
-	"bergamot-go/internal/testmodel"
+	"github.com/AvrovaDonz2026/bergamot-go/internal/testmodel"
 )
 
 func TestLoadRealModel(t *testing.T) {

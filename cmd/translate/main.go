@@ -18,13 +18,13 @@ import (
 	"strings"
 	"time"
 
-	"bergamot-go/internal/engine"
-	"bergamot-go/internal/hub"
-	"bergamot-go/internal/kernels"
-	"bergamot-go/internal/marian"
-	"bergamot-go/internal/model"
-	"bergamot-go/internal/shortlist"
-	"bergamot-go/internal/spm"
+	"github.com/AvrovaDonz2026/bergamot-go/internal/engine"
+	"github.com/AvrovaDonz2026/bergamot-go/internal/hub"
+	"github.com/AvrovaDonz2026/bergamot-go/internal/kernels"
+	"github.com/AvrovaDonz2026/bergamot-go/internal/marian"
+	"github.com/AvrovaDonz2026/bergamot-go/internal/model"
+	"github.com/AvrovaDonz2026/bergamot-go/internal/shortlist"
+	"github.com/AvrovaDonz2026/bergamot-go/internal/spm"
 )
 
 func main() {

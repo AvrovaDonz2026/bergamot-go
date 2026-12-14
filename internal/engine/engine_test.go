@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"bergamot-go/internal/testmodel"
+	"github.com/AvrovaDonz2026/bergamot-go/internal/testmodel"
 )
 
 // wordOverlap 计算两段译文的词级重合率（Jaccard），用于验证联合短名单微批译文与单句基线高度语义一致且无错位。

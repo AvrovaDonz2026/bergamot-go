@@ -4,7 +4,7 @@ import (
 	"slices"
 	"testing"
 
-	"bergamot-go/internal/testmodel"
+	"github.com/AvrovaDonz2026/bergamot-go/internal/testmodel"
 )
 
 func TestLoadAndFilterRealShortlist(t *testing.T) {

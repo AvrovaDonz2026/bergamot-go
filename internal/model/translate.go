@@ -3,9 +3,9 @@ package model
 import (
 	"math"
 
-	"bergamot-go/internal/kernels"
-	"bergamot-go/internal/shortlist"
-	"bergamot-go/internal/spm"
+	"github.com/AvrovaDonz2026/bergamot-go/internal/kernels"
+	"github.com/AvrovaDonz2026/bergamot-go/internal/shortlist"
+	"github.com/AvrovaDonz2026/bergamot-go/internal/spm"
 )
 
 // TranslateOptions 配置自回归解码行为。

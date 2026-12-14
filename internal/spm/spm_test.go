@@ -4,7 +4,7 @@ import (
 	"strings"
 	"testing"
 
-	"bergamot-go/internal/testmodel"
+	"github.com/AvrovaDonz2026/bergamot-go/internal/testmodel"
 )
 
 func TestLoadAndRoundTripRealVocab(t *testing.T) {

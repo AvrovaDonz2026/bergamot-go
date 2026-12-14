@@ -5,11 +5,11 @@ import (
 	"sync"
 	"testing"
 
-	"bergamot-go/internal/kernels"
-	"bergamot-go/internal/marian"
-	"bergamot-go/internal/shortlist"
-	"bergamot-go/internal/spm"
-	"bergamot-go/internal/testmodel"
+	"github.com/AvrovaDonz2026/bergamot-go/internal/kernels"
+	"github.com/AvrovaDonz2026/bergamot-go/internal/marian"
+	"github.com/AvrovaDonz2026/bergamot-go/internal/shortlist"
+	"github.com/AvrovaDonz2026/bergamot-go/internal/spm"
+	"github.com/AvrovaDonz2026/bergamot-go/internal/testmodel"
 )
 
 const benchEnDeSentence = "The quick brown fox jumps over the lazy dog while translating modern web pages locally on CPU."

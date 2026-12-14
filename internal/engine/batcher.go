@@ -5,7 +5,7 @@ import (
 	"sync"
 	"time"
 
-	"bergamot-go/internal/hub"
+	"github.com/AvrovaDonz2026/bergamot-go/internal/hub"
 )
 
 const (

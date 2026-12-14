@@ -11,7 +11,7 @@ import (
 	"strings"
 	"testing"
 
-	"bergamot-go/internal/testmodel"
+	"github.com/AvrovaDonz2026/bergamot-go/internal/testmodel"
 )
 
 func TestNormalizeLang(t *testing.T) {

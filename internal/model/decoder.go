@@ -3,7 +3,7 @@ package model
 import (
 	"math"
 
-	"bergamot-go/internal/kernels"
+	"github.com/AvrovaDonz2026/bergamot-go/internal/kernels"
 )
 
 // EncoderCache 保存每个解码层预先投影好的跨注意力 K/V 矩阵（每句仅计算一次）。

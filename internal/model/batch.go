@@ -5,7 +5,7 @@ import (
 	"slices"
 	"sync"
 
-	"bergamot-go/internal/kernels"
+	"github.com/AvrovaDonz2026/bergamot-go/internal/kernels"
 )
 
 // batchItem 记录批量贪心解码中单个非空句子的运行时状态。

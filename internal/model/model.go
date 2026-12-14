@@ -8,8 +8,8 @@ import (
 	"math"
 	"sync"
 
-	"bergamot-go/internal/kernels"
-	"bergamot-go/internal/marian"
+	"github.com/AvrovaDonz2026/bergamot-go/internal/kernels"
+	"github.com/AvrovaDonz2026/bergamot-go/internal/marian"
 )
 
 const (

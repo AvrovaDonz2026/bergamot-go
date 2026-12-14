@@ -13,7 +13,7 @@ import (
 	"sync"
 	"unsafe"
 
-	"bergamot-go/internal/engine"
+	"github.com/AvrovaDonz2026/bergamot-go/internal/engine"
 )
 
 // Only integer handles cross the ABI. Close removes the handle before waiting

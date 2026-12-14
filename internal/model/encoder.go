@@ -3,7 +3,7 @@ package model
 import (
 	"math"
 
-	"bergamot-go/internal/kernels"
+	"github.com/AvrovaDonz2026/bergamot-go/internal/kernels"
 )
 
 // Encode 对源 token 序列执行完整的 Post-Norm Transformer 编码器前向计算，
