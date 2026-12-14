@@ -1,19 +1,24 @@
-# bergamot-go (v7)
+# bergamot-go
 
-纯 Go（`CGO_ENABLED=0`）实现的 **Firefox Translations（Bergamot / Marian NMT）** 多语言专用 CPU 推理引擎，内置 **5 级 CPU SIMD 汇编后端矩阵**（x86-64 `avx512` / `avx2` + ARM64 完整 3 级 `i8mm` / `neon` / `neon-base`）、**v7 三级多线程并发架构**（请求级动态批处理 + 句级 LPT/连续微批常驻工作池 + 算子级零伪共享并行）、118 语种自动发现与英语 Pivot 路由、轻量 HTTP JSON 服务以及 QEMU 跨架构自动化验证。
+`bergamot-go` 是 Firefox Translations（Bergamot / Marian NMT）模型的纯 Go CPU 推理实现，可在 `CGO_ENABLED=0` 下构建。仓库包含 CLI、HTTP JSON 服务和 Go 库接口。它支持 x86-64 与 ARM64 的 SIMD 后端、按需加载本地模型、多语种模型发现，以及缺少直连模型时经英语 Pivot 翻译。
 
-> 📖 **完整架构与底层原理详解请阅读：[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**（涵盖模块分层与端到端数据流、Marian/SentencePiece/Shortlist 二进制格式、Transformer+SSRU 计算图、5 级 SIMD 后端的数学证明与寄存器分块、v7 三级多线程架构、QEMU ARM64 验证流程及二次开发指南）。
+架构、模型格式、后端选择和并发实现见[架构说明](docs/ARCHITECTURE.md)。参数与测量数据依赖硬件、模型、文本长度和并发模式，下面的性能提示只代表文中明确描述的本机测试。
 
-## v7 核心特性
+## 并发与性能
 
-### 三级多线程并发架构
+引擎使用常驻 worker pool 调度分句，并按源句长度降序分配工作。`BatchSize` 控制每个 worker 一次进行贪心微批解码的句子数。默认值为 4，且受句子总数和 Worker 数量限制。它会影响吞吐和输出，建议针对实际模型与文本测量后设置。
 
-1. **请求级动态批处理（`DynamicBatcher`）**：HTTP 服务在 `-batch-wait` 微秒/毫秒时间窗内自动合并同语种对并发请求（上限 `-max-batch`），显著提升高并发场景下的解码微批填充率与系统吞吐。
-2. **句级常驻工作池 + LPT 长度排序 + 连续微批解码（`Engine` + `TranslateBatchGreedy`）**：
-   - 常驻 Worker Pool（`-workers`）配合 **LPT（长句优先）长度排序**，彻底避免长短句混合时的长尾拖慢；
-   - 每个 Worker 内部将长度相近的句子打包为 `M=4` 微批（可由 `-batch-size` 调节），满载命中 `4×6`（AVX-512）/ `4×4`（ARM64 I8MM/NEON）/ `2×4`（AVX2）GEMM 微内核；任意句子生成 `EOS` 后立即退出活跃集（Continuous Batching），零 padding 算力浪费。
-3. **算子级零伪共享并行（`kernels.ParallelMatMulI8`）**：
-   - 针对超大单矩阵（$M \cdot N \cdot K \ge 2{,}000{,}000$ MACs，中小矩阵自动走串行快路径避免同步开销），采用双轴自适应切分：大 $M$ 场景（$M \ge \text{threads} \times 4$）沿 `M` 维按 4 行对齐切分，写入完全连续独占行；大 $N$ 小 $M$ 场景沿 `N` 维按 48 行（192B = 3×64B Cache Line，`LCM(16, 6, 8, 4)`）零拷贝切分，彻底消除多核缓存行伪共享并与单线程保持 100% 位精确一致。
+一次本机实测使用 AMD Ryzen 5 3500C、AVX2、英语到德语模型和 16 句文档。2 workers 下，微批大小 1/2/4/8 的吞吐中位数分别约为 367/481/591/477 token/s。每个配置运行三轮，每轮处理 3 个文档。该输入上大小 4 快于 2 和 8，因此保留默认值 4。结果只代表这台机器与该模型、输入。此前 8-worker 测量中的 2/4/8 受调度上限影响，实际批大小均为 2，不能用于比较这几种配置。其他 CPU、模型、语言对或服务负载应重新测量。
+
+CLI 的 `-workers` 和 `-batch-size`、Go 库的 `Config.Workers` 和 `Config.BatchSize` 可按实际负载调节。HTTP `-max-batch` 与 `-batch-wait` 控制并发请求聚合，会额外增加等待时间。
+
+## 功能
+
+### 并发调度与矩阵内核
+
+1. **HTTP 请求聚合（`DynamicBatcher`）**：服务可在 `-batch-wait` 时间窗内合并同语种对的并发请求。等待时间与批次上限由 `-batch-wait` 和 `-max-batch` 控制，延迟与吞吐取决于并发流量。
+2. **句级工作调度（`Engine`）**：常驻 Worker Pool 处理分句任务，按源句长度降序排列以减少负载不均。Greedy 模式可使用 `-batch-size` 进行微批解码。微批设置会影响吞吐和生成结果，应在目标环境测量。
+3. **并行矩阵工具（`kernels.ParallelMatMulI8`）**：仓库提供可供内部调用和测试的并行矩阵乘函数。它目前未接入 `Engine` 的推理路径，不能据此推断常规翻译会使用算子级并行。
 
 ### 5 级 CPU SIMD 汇编后端与多语言能力
 
@@ -27,7 +32,7 @@
   - **全热路径 x86 SIMD 算子**：全面加速 **`QuantizeF32`**、**`LayerNorm`**、**`ReLU`**、**`DotF32`** 与 **`AxpyF32`**，配合高精度 `FastExpF32`（最大相对误差 `2.6e-7`）与 `FastSigmoidF32`。
 - **x86-64 宿主机 QEMU ARM64 三级 ISA 自动验证**：
   - `scripts/test_arm64_qemu.sh` 自动交叉编译 `CGO_ENABLED=0 GOOS=linux GOARCH=arm64` 测试与推理二进制，并通过 `qemu-aarch64-static` 依次在 `-cpu max`（`i8mm`）、`-cpu neoverse-n1`（`neon`）与 `-cpu cortex-a53`（`neon-base`）下运行内核单测与端到端 `en → de` 冒烟测试。
-- **Batched Beam Search、零 GC Workspace 池与 118 语种多语言能力**：
+- **Batched Beam Search、Workspace 复用与多语种路由**：
   - 支持连续微批 Greedy、单句 Greedy 与带 Marian 长度归一化、早停及写时按需状态克隆的 Beam Search；`sync.Pool` 复用 Encoder/Decoder `Workspace` 与 Cross-Attention KV Cache 缓冲。
   - `internal/hub` 支持全部 118 个 Firefox 语种对自动发现、联合/分离词表、绑定/非绑定嵌入权重、**自动两跳英语 Pivot 路由**（如 `zh → de`）及纯 Go 一键下载解压；`internal/splitter` 在 CJK → 拉丁语跨句拼接时自动补入单个空格。
 
@@ -39,7 +44,7 @@ bergamot-go/
 │   └── ARCHITECTURE.md       # 系统架构、二进制格式、5 级 SIMD 数学证明与 v7 三级并发设计
 ├── cmd/translate/            # CLI、HTTP JSON 翻译服务与 DynamicBatcher 请求合批
 ├── internal/
-│   ├── kernels/              # 5 级 CPU SIMD 汇编内核 + parallel.go 零伪共享并行 + 基准测试
+│   ├── kernels/              # CPU SIMD 汇编内核、独立并行矩阵工具与基准测试
 │   ├── marian/               # Marian v1 二进制权重与 YAML 配置解析
 │   ├── spm/                  # 纯 Go SentencePiece Unigram 分词器
 │   ├── shortlist/            # 二进制 Lexical Shortlist 解析
@@ -116,7 +121,7 @@ CGO_ENABLED=0 GOOS=linux  GOARCH=arm64 go build -o translate-linux-arm64  ./cmd/
 
 ```bash
 ./translate -models-dir ./model_data -backend auto -download \
-  -workers 8 -batch-size 4 -max-batch 32 -batch-wait 5ms -serve :8080
+  -workers 8 -batch-size 4 -max-batch 8 -batch-wait 2ms -serve :8080
 
 curl -X POST http://127.0.0.1:8080/translate \
   -H 'Content-Type: application/json' \
@@ -125,7 +130,7 @@ curl -X POST http://127.0.0.1:8080/translate \
 
 常用并发调优参数说明：
 - `-workers`：常驻句级 Worker goroutine 数量（默认 `runtime.NumCPU()`）。
-- `-batch-size`：单个 Worker 内部连续微批解码大小（推荐 `4`，直接命中 `4×6`/`4×4` GEMM 微内核）。
+- `-batch-size`：单个 Worker 内部贪心微批大小（默认 `4`）。大小 `1` 关闭微批。较大批次可能提升部分负载的吞吐，也可能改变译文，应基于目标负载测量。
 - `-max-batch`：HTTP `DynamicBatcher` 单次合并的最大并发请求数。
 - `-batch-wait`：HTTP `DynamicBatcher` 聚合并发请求的最大等待窗口（如 `2ms`–`5ms`）。
 
@@ -140,7 +145,7 @@ bash scripts/download_model.sh
 bash scripts/download_model.sh model_data/zh-Hans-en zh-Hans-en
 CGO_ENABLED=0 go test ./...
 
-# 算子级零伪共享并行测试与多核加速基准
+# 独立并行矩阵工具的正确性测试与基准
 CGO_ENABLED=0 go test -v -bench=BenchmarkParallelMatMulI8 ./internal/kernels/...
 
 # 全量内核微基准

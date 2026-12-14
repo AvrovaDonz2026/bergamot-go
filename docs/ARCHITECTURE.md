@@ -1,6 +1,6 @@
 # bergamot-go 架构设计文档
 
-本文档全面阐述 **bergamot-go (v7)** —— 纯 Go（`CGO_ENABLED=0`）实现的 Firefox Translations（Bergamot / Marian NMT）CPU 离线神经机器翻译推理引擎的整体架构、二进制协议、计算图、**5 级 CPU SIMD 汇编后端矩阵**（x86-64 `avx512`/`avx2` + ARM64 `i8mm`/`neon`/`neon-base`）的数学证明、QEMU 跨架构验证体系、**v7 三级多线程并发架构**（请求级动态批处理 + 句级 LPT/连续微批常驻工作池 + 算子级零伪共享 `ParallelMatMulI8`）及二次开发指南。
+本文档介绍 **bergamot-go** 的模块结构、模型数据格式、Transformer 与 SSRU 推理流程、x86-64 和 ARM64 汇编后端、模型路由及测试方式。仓库还包含 HTTP 请求聚合、分句调度和并行矩阵计算工具。并行矩阵工具目前没有接入 `Engine` 翻译路径。性能数据只适用于注明的硬件、模型和输入。
 
 ---
 
@@ -13,8 +13,8 @@ Firefox Translations（基于 Bergamot Project 与 Marian NMT）的蒸馏学生�
 对于此类轻量级 CPU 推理负载，传统 C++/CGo 绑定方案往往面临跨平台交叉编译工具链复杂（`glibc`/`musl`/macOS SDK 依赖）、CGo 每次边界调用约 40–100ns 的栈切换开销以及内存生命周期割裂等问题。采用 **纯 Go + Go Plan 9 汇编内核（`CGO_ENABLED=0`）** 带来以下工程优势：
 
 1. **零 CGo 单二进制静态交付**：无需 C++ 编译器、ONNX Runtime 或 SentencePiece C++ 库，单条 `CGO_ENABLED=0 GOOS=... GOARCH=... go build` 即可产出静态可执行文件，一键交叉编译至 Linux/macOS/Windows 的 `amd64` 与 `arm64` 平台。
-2. **原生汇编直达硬件峰值**：通过 Go 汇编（`.s`）+ `//go:noescape` 直接调用 x86-64 **AVX-512 VNNI**（`4×6` 融合 GEMM / `1×8` 融合 GEMV）、**AVX2**（`2×4` 融合 GEMM / `1×4` GEMV）与 ARM64 **I8MM (`SMMLA`)**、**NEON DotProd (`SDOT`)**、**ARMv8.0 NEON Baseline (`SMULL`/`SMLAL` + `SADALP`)** 指令，调用开销等同于普通函数调用（无 CGo 调度器切换），寄存器分块微内核可逼近 CPU 内存带宽与 MAC 吞吐极限。
-3. **三级多线程并发架构兼顾高吞吐与低延迟**：v7 构建了从 HTTP 入口到最底层矩阵算子的三级并行体系——入口层 `DynamicBatcher` 动态合并并发请求；引擎层常驻 Worker Pool 通过 **LPT 长度排序 + `M=4` 连续微批解码（Continuous Batching）** 满载命中 `4×6`/`4×4`/`2×4` GEMM 微内核并消除长尾；算子层 `ParallelMatMulI8` 针对超大单矩阵提供 `M`/`N` 双轴缓存行对齐并行（零伪共享）。
+2. **原生汇编后端**：通过 Go 汇编（`.s`）+ `//go:noescape` 实现 x86-64 **AVX-512 VNNI**（`4×6` GEMM / `1×8` GEMV）、**AVX2**（`2×4` GEMM / `1×4` GEMV）与 ARM64 **I8MM (`SMMLA`)**、**NEON DotProd (`SDOT`)**、**ARMv8.0 NEON Baseline (`SMULL`/`SMLAL` + `SADALP`)** 内核。实际速度取决于处理器、模型及运行参数。
+3. **并发与矩阵工具**：HTTP 层的 `DynamicBatcher` 可聚合同语种对请求；引擎层使用常驻 Worker Pool、LPT 长度排序和可配置贪心微批；`ParallelMatMulI8` 提供独立的分片计算工具，目前没有接入引擎推理路径。
 4. **极简依赖面**：全仓库除 `golang.org/x/sys/cpu`（用于运行时 CPU 指令集探测）外零外部依赖；Marian `.bin`、SentencePiece Protobuf、BinaryShortlist、gzip 模型下载与 HTTP 服务全部由 Go 标准库与自研解析器完成。
 
 ---
@@ -41,7 +41,7 @@ flowchart TD
         TR["Translator (SrcTokenizer / TrgTokenizer + Shortlist)"]
         ENC["Encoder (6 层 Post-Norm Transformer)"]
         DEC["Decoder (N 层 SSRU + Cross-Attention + FFN)"]
-        SEARCH["TranslateBatchGreedy (M=4 连续微批) / Greedy / Batched Beam Search"]
+        SEARCH["TranslateBatchGreedy (可配置微批) / Greedy / Batched Beam Search"]
         POOL["sync.Pool Workspace (EncoderScratch + EncoderCache + DecoderScratch)"]
     end
 
@@ -51,8 +51,8 @@ flowchart TD
         SL["internal/shortlist (BinaryShortlist CSR 裁剪)"]
     end
 
-    subgraph Kernels["底层计算内核 (internal/kernels: 5 级 SIMD + L3 算子并行)"]
-        PMM["L3: ParallelMatMulI8 (M 4行对齐 / N 48行=192B 零伪共享并行)"]
+    subgraph Kernels["底层计算内核 (internal/kernels: SIMD 后端与矩阵工具)"]
+        PMM["ParallelMatMulI8 (独立矩阵计算工具)"]
         DISP["CPU 特性探测与动态分发 (dispatch_*.go)"]
         AVX512["x86-64 avx512 (VNNI 4x6 GEMM / 1x8 GEMV + SIMD F32)"]
         AVX2["x86-64 avx2 (2x4 零饱和 GEMM / 1x4 GEMV + SIMD F32)"]
@@ -102,7 +102,7 @@ flowchart TD
    - `spm.Tokenizer.Encode` 执行文本规范化与 Trie + Viterbi 动态规划分词，并在末尾追加源端 `EOS`。
    - 若启用 Shortlist，`shortlist.Shortlist.Filter` 聚合微批内候选目标词表索引 `activeIdx`（并确保包含目标端 `EOS`）。
    - 从 `Model.wsPool` 借用 `*Workspace`，执行 `encodeWithWorkspace` 与 `prepareEncoderCacheWithWorkspace` 预计算 Cross-Attention `K`/`V`。
-   - 在 Greedy 模式下，当微批包含多条相近长度句子时（默认 `-batch-size 4`），调用 **`TranslateBatchGreedy`** 将 `M=4` 句打包送入融合 GEMM 微内核（`4×6`/`4×4`/`2×4`），每步一旦某句生成 `trgEOS` 即刻退出活跃集（Continuous Batching）；Beam 模式走 `decodeBeamWithWorkspace`。
+   - Greedy 模式下，微批包含多条句子时调用 **`TranslateBatchGreedy`**，具体批大小由 `-batch-size` 或 `Config.BatchSize` 控制。微批解码使用矩阵乘内核，某句结束后不再为其生成后续 token；Beam 模式走 `decodeBeamWithWorkspace`。
    - 归还 `Workspace` 至 `sync.Pool`，调用 `TrgTokenizer.Decode` 还原为 UTF-8 字符串。
 5. **译文重组**：`splitter.Join` 按原始索引还原所有段落换行与空白；针对原文为 CJK（`TrailingSep == ""`）而译文为拉丁语系的相邻句，自动在句末 ASCII 标点/字母与下句首拉丁字符间插入单个空格 `" "`，保持 CJK → CJK 无空格拼接。
 
@@ -211,9 +211,9 @@ Firefox/Bergamot 学生模型使用 **SSRU（Simpler Simple Recurrent Unit）** 
 
 - **最大步数约束**：`maxSteps = clamp(ceil(len(srcTokens) * MaxLengthFactor) + 5, 32, MaxLength)`（默认 `MaxLengthFactor=3.0`, `MaxLength=512`）。
 - **单句 Greedy（`BeamSize == 1`）**：全程复用 `ws.decState` 与 `ws.logits`，每步 $O(|V_{\text{active}}|)$ 取 `argmax`，遇到 `trgEOS` 立即终止。
-- **连续微批解码（`TranslateBatchGreedy`，v7 新增）**：
-  - 将同一 Worker 内长度相近的 $B$ 个句子（默认 `B = 4`）打包为连续微批：每解码步将当前所有活跃句子的解码器隐状态堆叠为 `[B_active, D]` 矩阵，一次性调用 `MatMulI8(M = B_active)`，直接命中 AVX-512 `4×6`、ARM64 I8MM/NEON `4×4` 或 AVX2 `2×4` 寄存器分块微内核，将线性层权重访存带宽降至原来的 $1/B_{\text{active}}$。
-  - **完成即退（Continuous Batching）**：每步采样完成后检查各活跃句是否产出 `trgEOS` 或达到各自 `maxSteps`；已完成句子立即从活跃槽位中压缩移除，后续解码步仅对剩余活跃句执行计算，消除传统静态 padding batch 的无效算力浪费。
+- **微批解码（`TranslateBatchGreedy`）**：
+  - 至多 $B$ 个句子的解码器隐状态堆叠为 `[B_active, D]` 矩阵，并批量执行矩阵乘。`B` 由 `BatchSize` 设置，默认值为 4，调度时还会限制为不大于 `ceil(S / Workers)`。较大的批次可能提升部分场景的吞吐，也会改变计算路径和生成结果。单机测量数据及其限制见第 6.1 节。
+  - **完成后停止解码**：每步检查活跃句是否产出 `trgEOS` 或达到各自 `maxSteps`；完成的句子不再生成后续 token。批处理中活跃行管理和矩阵批次形状会影响剩余工作的计算量。
 - **Beam Search（`BeamSize > 1`）**：
   - 支持将同一解码步的 $B$ 个活跃假设（Active Hypotheses）统一推进并做 `logSoftmaxInPlace` 与 Top-$2B$ 筛选（采用小容量插入排序，避免全词表排序）。
   - **写时按需克隆状态**：单步内先就地更新父假设的 `DecoderState`，仅当多个幸存子假设共享同一父状态指针时才调用 `state.Clone()`（整块 `slab` 连续拷贝），最小化内存分配。
@@ -372,45 +372,45 @@ SDOT Vd.4S, Vn.16B, Vm.16B = 0x4e809400 | (Rm << 16) | (Rn << 5) | Rd
 
 ---
 
-## 6. v7 三级多线程架构、内存池与多语言 Pivot 路由
+## 6. 并发调度、内存复用与多语言 Pivot 路由
 
-### 6.1 v7 三级多线程并发架构总览
+### 6.1 HTTP 聚合、句级调度与并行矩阵工具
 
-面对真实业务中从"高并发短请求 HTTP 服务"到"长文档批量翻译"再到"超大单矩阵算子加速"的多样化负载，v7 构建了彼此解耦、协同配合的**三级多线程架构**：
+HTTP 请求聚合和引擎句级调度是服务的实际执行路径。`ParallelMatMulI8` 是独立的矩阵计算工具，当前没有被引擎调用。
 
 | 层级 | 核心组件 | 控制参数 | 优化目标与核心机制 |
 | :--- | :--- | :--- | :--- |
 | **L1：请求级动态批处理** | `DynamicBatcher`（HTTP 服务层） | `-max-batch`, `-batch-wait` | 在极短等待窗口内合并同语种对并发 HTTP 请求，提升解码微批填充率与总体 QPS |
-| **L2：句级常驻工作池 + LPT + 连续微批** | `Engine` + `TranslateBatchGreedy` | `-workers`, `-batch-size` | 常驻 Worker 消除启停开销；LPT 长句优先防长尾；Worker 内按相近长度打包 `M=4` 微批命中 `4×6`/`4×4`/`2×4` GEMM 微内核，完成一句立即退出（Continuous Batching） |
-| **L3：算子级零伪共享并行** | `kernels.ParallelMatMulI8` | `threads`（阈值 $\ge 2\text{M}$ MACs） | 超大单矩阵按 `M`（4 行对齐）或 `N`（48 行 = 192B = 3×64B Cache Line 对齐）自适应切分，杜绝多核缓存行伪共享并保持 100% 位精确一致 |
+| **L2：句级常驻工作池 + LPT + 微批** | `Engine` + `TranslateBatchGreedy` | `-workers`, `-batch-size` | 常驻 Worker 复用调度线程；LPT 长句优先调度；Greedy 模式按配置将句子组成微批。收益受请求规模与句长分布影响 |
+| **独立矩阵工具** | `kernels.ParallelMatMulI8` | `threads` | 提供按 `M` 或 `N` 分片的 INT8 矩阵乘实现，并由单独的内核测试覆盖。当前未接入 `Engine` 翻译路径 |
 
 #### Level 1：请求级动态批处理（`DynamicBatcher`）
 
 在 `-serve` HTTP 服务模式下，并发到达的 `/translate` 请求往往单条文本较短（1–3 句），直接逐条推理难以填满微批宽度。`DynamicBatcher` 按 `(from, to)` 语种对维护轻量请求队列：
 - 当队列长度达到 **`-max-batch`** 或自首条请求入队起经过 **`-batch-wait`**（如 `2ms`–`5ms`）时，立即触发一次批提交至 `Engine`；
-- 低并发时仅增加极小等待上限，高并发时自动合并为大批次进入 L2 调度，显著提高 CPU 缓存命中率与系统吞吐。
+- 低并发时请求会等待到达上限或超时；高并发时可更早形成批次。是否提高吞吐取决于请求到达模式、模型和硬件。
 
-#### Level 2：句级常驻工作池 + LPT 长度排序 + 连续微批解码（`Engine` + `TranslateBatchGreedy`）
+#### Level 2：句级常驻工作池 + LPT 长度排序 + 贪心微批（`Engine` + `TranslateBatchGreedy`）
 
-- **常驻 Worker Pool（`-workers`）**：`Engine` 维护固定大小的常驻工作池，避免每次请求重复创建/销毁 goroutine 与频繁触发栈扩容。
-- **LPT（Longest Processing Time First）长度排序**：分句（或动态合批）后先按源句字符/token 长度降序排列，长句优先派发给空闲 Worker，短句自动填充尾部空隙，从算法上消除长短句混合时的长尾拖慢。
-- **连续微批解码（Continuous Batching，`-batch-size`）**：每个 Worker 从排序队列中连续取出长度相近的若干句子（默认 `M=4`）调用 `TranslateBatchGreedy`。由于组内句长接近，各句的解码步数高度一致，每步直接命中 `4×6`（AVX-512）/ `4×4`（ARM64 I8MM/NEON）/ `2×4`（AVX2）GEMM 微内核；任意句子一旦生成 `EOS` 立即退出活跃集，不空跑多余步数。
+- **常驻 Worker Pool（`-workers`）**：`Engine` 维护固定大小的常驻工作池，复用 goroutine 处理分句任务。
+- **LPT（Longest Processing Time First）长度排序**：每次调度前按源句字符数降序排列，随后组成固定大小的任务块。该策略可减少部分混合句长输入的负载不均，不能消除所有长尾。
+- **贪心微批解码（`-batch-size`）**：引擎按源句字符长度降序排列，再将相邻任务分成至多 `BatchSize` 条一组并调用 `TranslateBatchGreedy`。实际微批上限为 `min(BatchSize, ceil(S / Workers))`，其中 $S$ 是输入句数。吞吐会受模型、硬件、句长和批次尾部大小影响。默认值为 4。一次 Ryzen 5 3500C / AVX2 / en→de 的 16 句文档测量中，2 workers、批次大小 1/2/4/8 的三次中位吞吐分别约为 367/481/591/477 token/s，每轮处理 3 个文档。该输入上大小 4 快于 2 和 8，因此保留默认值 4。该测量只代表这台机器和这组输入，其他部署应重新测量。批次大小还可能影响生成结果。此前 8 workers 的 16 句测量中，有效上限为 2，因此 2/4/8 配置实际都按 2 执行，无法比较这些配置的请求时间。
 - **锁层级不变量（`internal/engine/engine.go`）**：
   - `Engine` 维护两把锁：`mu sync.RWMutex`（保护 `translators` 映射表）与 `loadMu sync.Mutex`（串行化磁盘模型加载与网络下载）。
   - 锁顺序严格固定为 **`loadMu -> mu`**，绝不反向加锁。高频热路径命中缓存仅需 `mu.RLock()`，完全不被冷启动语种的磁盘/网络 I/O 阻塞。
 
-#### Level 3：算子级零伪共享并行（`kernels.ParallelMatMulI8`）
+#### 独立矩阵工具（`kernels.ParallelMatMulI8`）
 
-在低并发大单句（如长文本 Encoder GEMM）或大词表输出投影（无 Shortlist 的 `512 × 32000` Decoder GEMV）场景下，句级并行无法打满多核。`internal/kernels/parallel.go` 提供算子级并行原语 `ParallelMatMulI8`：
+`internal/kernels/parallel.go` 提供独立的并行矩阵乘函数，当前没有从 `Engine` 或模型推理代码调用。以下说明仅描述该函数的实现和测试行为，不表示常规翻译会使用算子级并行。
 
 1. **串行快路径阈值（$2{,}000{,}000$ MACs）**：当 `threads <= 1` 或 $M \cdot N \cdot K < 2{,}000{,}000$ 时，直接调用 `b.MatMulI8`。这是因为 Go 唤醒 goroutine 与 `sync.WaitGroup` 同步耗时约 2–5 µs，中小矩阵（如 $1 \times 512 \times 512 \approx 262\text{K}$ MACs）单核 SIMD 仅需 < 2 µs，串行快路径可避免同步开销带来的负优化。
 2. **M 维 4 行对齐切分（当 $M \ge \text{threads} \times 4$）**：
    - 适用于大 $M$ 的 Encoder GEMM（如 $M=64, N=2048, K=512$）。
    - 按 `mShardAlign = 4` 行对齐切分激活矩阵 `a` 与 `aScales`，确保每个 Worker 内部满载命中 `4×6` / `4×4` / `2×4` GEMM 微内核，并直接写入 `dst[mStart*N : mEnd*N]` 的完全连续独占行区间，零步长拷贝且无伪共享。
-3. **N 维 48 行（192B = 3 × 64B Cache Line）对齐切分（当 $M < \text{threads} \times 4$）**：
-   - 适用于大 $N$、小 $M$ 的 Decoder GEMV（$M=1$）与微批全词表投影（$M=4$）。
+3. **N 维按 48 行分片（当 $M < \text{threads} \times 4$）**：
+   - 适用于大 $N$、小 $M$ 的 Decoder GEMV（$M=1$）与微批全词表投影（$M$ 由微批设置决定）。
    - 选取 `nShardAlign = 48` 作为最小分片粒度：
-     - **零伪共享（Zero False Sharing）**：$48 \times 4\text{ bytes} = 192\text{ bytes} = 3 \times 64\text{B Cache Line}$，相邻核心写入 `dst` 的边界严格落在不同缓存行上，彻底消除多核 MESI 缓存行乒乓；
+     - 每片宽度为 48 个 `float32`，即 192 字节，并与文档所述 SIMD 列分块宽度对齐。该宽度本身不能保证 `dst` 起始地址按缓存行对齐，因此不能保证消除所有缓存行共享；
      - **全后端 SIMD 分块对齐**：$48 = \text{LCM}(16, 6, 8, 4)$，同时整除 64B 缓存行（16 个 `float32`）、AVX-512 `4×6` GEMM（6）、AVX-512 `1×8` GEMV（8）以及 AVX2/ARM64 `4`-wide 分块（4），非尾分片零余数分支；
      - **零拷贝子视图**：仅通过切片构造轻量 `PackedMatrix` 子视图（`Data[nStart*KPadded : nEnd*KPadded]` 天然保持 64B 对齐）与 `bias[nStart:nEnd]`。$M=1$ 时直接原地写入 `dst[nStart:nEnd]`；$1 < M < \text{threads} \times 4$ 时通过 `sync.Pool` 复用局部输出缓冲以保持满载 GEMM 微内核，再写回缓存行对齐的 `dst` 区间。
 4. **主调协程复用**：两种切分路径均将第 0 分片留在主调 goroutine 直接执行，仅额外启动 `numWorkers - 1` 个 goroutine，减少一次调度延迟，且所有线程数（`1, 2, 4, 8`）均与单线程 `b.MatMulI8` 保持 **100% 位精确一致（bit-exact）**。
@@ -422,7 +422,7 @@ SDOT Vd.4S, Vn.16B, Vm.16B = 0x4e809400 | (Rm << 16) | (Rn << 5) | Rd
 - `cache EncoderCache` + `kSlab`/`vSlab`：连续平铺的 Cross-Attention K/V 缓存。
 - `decScratch` / `decState` / `decStateSlab` / `logits` / `topK`：Decoder 单步草稿、SSRU 状态与输出 logits。
 
-每次翻译调用在入口通过 `ws := m.AcquireWorkspace()` 借出缓冲，结束时 `defer m.ReleaseWorkspace(ws)` 归还。各切片采用按需扩容（`ensureF32` / `quantScratch.ensure`），稳态运行下几乎零 GC 分配且跨 Goroutine 完全无锁隔离。
+每次翻译调用通过 `m.AcquireWorkspace()` 借出缓冲，并在结束时归还。切片按需扩容（`ensureF32` / `quantScratch.ensure`），`sync.Pool` 可复用这些缓冲并减少部分分配；句子、批次和输出仍会产生分配。每个并发调用使用独立的 Workspace。
 
 ### 6.3 118 语种目录发现与两跳英语 Pivot 路由
 

@@ -362,8 +362,14 @@ func BenchmarkDocument16Sentences(b *testing.B) {
 		batchSize int
 	}{
 		{name: "workers=1_batchSize=1", workers: 1, batchSize: 1},
+		{name: "workers=2_batchSize=1", workers: 2, batchSize: 1},
+		{name: "workers=2_batchSize=2", workers: 2, batchSize: 2},
+		{name: "workers=2_batchSize=4", workers: 2, batchSize: 4},
+		{name: "workers=2_batchSize=8", workers: 2, batchSize: 8},
 		{name: fmt.Sprintf("workers=%d_batchSize=1", numCPU), workers: numCPU, batchSize: 1},
+		{name: fmt.Sprintf("workers=%d_batchSize=2", numCPU), workers: numCPU, batchSize: 2},
 		{name: fmt.Sprintf("workers=%d_batchSize=4", numCPU), workers: numCPU, batchSize: 4},
+		{name: fmt.Sprintf("workers=%d_batchSize=8", numCPU), workers: numCPU, batchSize: 8},
 	}
 
 	for _, tc := range configs {
