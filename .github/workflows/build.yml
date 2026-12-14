@@ -51,3 +51,29 @@ jobs:
             dist/*.sha256
           if-no-files-found: error
           retention-days: 14
+      - name: Package native C libraries
+        run: bash scripts/build_release.sh dist/lib lib
+      - name: Verify C shared and static linkage
+        working-directory: dist/lib
+        run: |
+          sha256sum -c *.sha256
+          tar -xzf libbergamot-*.tar.gz
+          cd libbergamot-*/
+          cc translate.c -L. -lbergamot -Wl,-rpath,'$ORIGIN' -o shared-example
+          cc translate.c libbergamot.a -pthread -lm -ldl -o static-example
+          for example in shared-example static-example; do
+            result=$("./$example" . en en 'Hello 世界')
+            test "$result" = 'Hello 世界'
+            if "./$example" . en de 'Hello'; then
+              echo 'Translation succeeded without a model' >&2
+              exit 1
+            fi
+          done
+      - uses: actions/upload-artifact@v6
+        with:
+          name: libbergamot-linux-${{ matrix.arch }}
+          path: |
+            dist/lib/*.tar.gz
+            dist/lib/*.sha256
+          if-no-files-found: error
+          retention-days: 14

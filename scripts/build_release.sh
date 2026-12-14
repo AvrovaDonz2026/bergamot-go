@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Build a release-ready CLI archive for the current platform.
+# Build the standalone CLI by default, or pass lib for the native C SDK.
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OUT_DIR="${1:-$ROOT/dist}"
 GOOS_VALUE="${GOOS:-$(go env GOOS)}"
@@ -12,15 +12,28 @@ if [[ "${GITHUB_REF_TYPE:-}" == tag && -n "${GITHUB_REF_NAME:-}" ]]; then
 else
   VERSION="$SHORT_SHA"
 fi
-BASE="bergamot-go-${VERSION}-${GOOS_VALUE}-${GOARCH_VALUE}"
+TARGET="${2:-cli}"
+case "$TARGET" in
+  cli) NAME=bergamot-go ;;
+  lib) NAME=libbergamot ;;
+  *) echo "Usage: $0 [output-directory] [cli|lib]" >&2; exit 2 ;;
+esac
+BASE="${NAME}-${VERSION//\//-}-${GOOS_VALUE}-${GOARCH_VALUE}"
 WORK_DIR="$(mktemp -d)"
 trap 'rm -rf "$WORK_DIR"' EXIT
 
-# Force a static pure-Go build regardless of the host environment.
-mkdir -p "$WORK_DIR/$BASE" "$OUT_DIR"
-CGO_ENABLED=0 GOOS="$GOOS_VALUE" GOARCH="$GOARCH_VALUE" \
-  go build -C "$ROOT" -trimpath -ldflags='-s -w' \
-  -o "$WORK_DIR/$BASE/translate" ./cmd/translate
+PACKAGE="$WORK_DIR/$BASE"
+mkdir -p "$PACKAGE" "$OUT_DIR"
+export GOOS="$GOOS_VALUE" GOARCH="$GOARCH_VALUE"
+build=(go build -C "$ROOT" -trimpath -ldflags='-s -w')
+if [[ "$TARGET" == lib ]]; then
+  export CGO_ENABLED=1
+  "${build[@]}" -buildmode=c-shared -o "$PACKAGE/libbergamot.so" ./cmd/libbergamot
+  "${build[@]}" -buildmode=c-archive -o "$PACKAGE/libbergamot.a" ./cmd/libbergamot
+  cp "$ROOT/examples/translate.c" "$ROOT/BUILD.md" "$PACKAGE/"
+else
+  CGO_ENABLED=0 "${build[@]}" -o "$PACKAGE/translate" ./cmd/translate
+fi
 cp "$ROOT/LICENSE" "$ROOT/README.md" "$WORK_DIR/$BASE/"
 printf '%s\n' "$VERSION" > "$WORK_DIR/$BASE/VERSION"
 printf '%s/%s go%s %s\n' "$GOOS_VALUE" "$GOARCH_VALUE" \

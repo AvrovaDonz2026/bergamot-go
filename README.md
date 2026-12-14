@@ -54,7 +54,7 @@ bergamot-go/
 
 ## 构建与打包
 
-发布归档的构建方式和 CI 上传说明见 [BUILD.md](BUILD.md)。
+Build 工作流分别提供 Linux AMD64 和 ARM64 的命令行程序与 C 库。库包含 `libbergamot.so`、`libbergamot.a`、`libbergamot.h` 和 C 示例。构建、链接和模型目录设置见 [BUILD.md](BUILD.md)。
 
 ## 快速开始
 
