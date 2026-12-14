@@ -62,22 +62,14 @@ func (m *Model) encodeWithWorkspace(srcTokens []int32, ws *Workspace) []float32 
 		layer.Wk.forward(m.Backend, k, x, s, qsc)
 		layer.Wv.forward(m.Backend, v, x, s, qsc)
 
-		clear(attnOut)
 		for head := 0; head < h; head++ {
 			hOff := head * dh
+			kHead := k[hOff:]
+			vHead := v[hOff:]
 			for i := 0; i < s; i++ {
 				qi := q[i*d+hOff : i*d+hOff+dh]
-				for j := 0; j < s; j++ {
-					kj := k[j*d+hOff : j*d+hOff+dh]
-					scores[j] = kernels.DotF32(qi, kj) * invSqrtDh
-				}
-				kernels.SoftmaxInPlace(scores)
-
 				outI := attnOut[i*d+hOff : i*d+hOff+dh]
-				for j := 0; j < s; j++ {
-					vj := v[j*d+hOff : j*d+hOff+dh]
-					kernels.AxpyF32(outI, vj, scores[j])
-				}
+				kernels.AttentionHeadF32(outI, qi, kHead, vHead, scores, s, dh, d, d, invSqrtDh)
 			}
 		}
 

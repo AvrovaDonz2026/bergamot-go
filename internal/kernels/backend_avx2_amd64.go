@@ -3,6 +3,9 @@
 package kernels
 
 //go:noescape
+func gemvI8AVX2(a *int8, b *int8, bias *float32, dst *float32, n, kPadded int, invScale float32)
+
+//go:noescape
 func dotI8_2x4AVX2(a0, a1 *int8, b0, b1, b2, b3 *int8, kPadded int, out *int32)
 
 //go:noescape
@@ -54,7 +57,7 @@ func (b *avx2Backend) QuantizeF32(dst []int8, scales []float32, src []float32, M
 	}
 }
 
-// MatMulI8 采用 2x4 寄存器分块微内核（dotI8_2x4AVX2）执行完整 INT8 矩阵乘与反量化。
+// MatMulI8 采用 2x4 寄存器分块微内核（dotI8_2x4AVX2）与融合 1x4 GEMV（gemvI8AVX2）执行完整 INT8 矩阵乘与反量化。
 func (b *avx2Backend) MatMulI8(dst []float32, a []int8, aScales []float32, bm *PackedMatrix, bias []float32, M int) {
 	N := bm.N
 	kPadded := bm.KPadded
@@ -134,46 +137,21 @@ func (b *avx2Backend) MatMulI8(dst []float32, a []int8, aScales []float32, bm *P
 		}
 	}
 
-	var acc4 [4]int32
+	var biasPtr *float32
+	if bias != nil {
+		biasPtr = &bias[0]
+	}
 	for ; m < M; m++ {
-		aPtr := &a[m*kPadded]
-		dstRow := dst[m*N : m*N+N]
 		invScale := float32(1.0) / (aScales[m] * quantMultB)
-
-		n := 0
-		for ; n+3 < N; n += 4 {
-			dot4AVX2(
-				aPtr,
-				&bData[n*kPadded],
-				&bData[(n+1)*kPadded],
-				&bData[(n+2)*kPadded],
-				&bData[(n+3)*kPadded],
-				kPadded,
-				&acc4[0],
-			)
-			v0 := float32(acc4[0]) * invScale
-			v1 := float32(acc4[1]) * invScale
-			v2 := float32(acc4[2]) * invScale
-			v3 := float32(acc4[3]) * invScale
-			if bias != nil {
-				v0 += bias[n]
-				v1 += bias[n+1]
-				v2 += bias[n+2]
-				v3 += bias[n+3]
-			}
-			dstRow[n] = v0
-			dstRow[n+1] = v1
-			dstRow[n+2] = v2
-			dstRow[n+3] = v3
-		}
-		for ; n < N; n++ {
-			acc := dot1AVX2(aPtr, &bData[n*kPadded], kPadded)
-			val := float32(acc) * invScale
-			if bias != nil {
-				val += bias[n]
-			}
-			dstRow[n] = val
-		}
+		gemvI8AVX2(
+			&a[m*kPadded],
+			&bData[0],
+			biasPtr,
+			&dst[m*N],
+			N,
+			kPadded,
+			invScale,
+		)
 	}
 }
 

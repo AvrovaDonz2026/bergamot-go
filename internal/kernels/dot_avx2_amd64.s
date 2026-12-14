@@ -23,24 +23,178 @@
 //        再用 VPADDD 累加。
 //
 // 寄存器分配表：
-//   1) dotI8_2x4AVX2（2x4 寄存器分块，零寄存器溢出，2x 权重带宽复用）：
+//   1) gemvI8AVX2（融合 N 循环 1×4 GEMV，含 1 行尾部，融合反量化与可选 Bias）：
+//      GP:  DI = a 基址, SI = b 当前行指针, R10 = bias 指针（可为 0）, R12 = dst 指针
+//           CX = 剩余输出行数 n, R9 = kPadded, R11 = 3*kPadded, AX = k 偏移量
+//      YMM: Y0..Y3    = 4 行 int32 点积累加器
+//           Y4 / Y5   = 激活向量 a / |a|（32B/iter）
+//           Y6 / Y7   = 权重加载与双路乘加临时寄存器
+//           Y8        = 16 x int16(1) 常量（全函数常驻）
+//      XMM: X9..X12   = 归约临时寄存器
+//           X15       = invScale 广播常量（全函数常驻）
+//   2) dotI8_2x4AVX2（2x4 寄存器分块，零寄存器溢出，2x 权重带宽复用）：
 //      GP:  DI/R11 = a0/a1, SI/DX/CX/R8 = b0..b3, R9 = kPadded, R10 = out, AX = k offset
 //      YMM: Y0..Y3   = 行 0 的 4 个 int32 累加器，Y4..Y7 = 行 1 的 4 个 int32 累加器
 //           Y8/Y9    = a0 / |a0|，Y10/Y11 = a1 / |a1|
 //           Y12      = 当前权重向量 b_j，Y13/Y14 = 乘加临时寄存器，Y15 = 16 x int16(1)
-//   2) dot4AVX2（1x4 尾行内核）：
+//   3) dot4AVX2（1x4 尾行内核）：
 //      GP:  DI = a, SI/DX/CX/R8 = b0..b3, R9 = kPadded, R10 = out, AX = k offset
 //      YMM: Y0..Y3 = 累加器，Y4/Y5 = a / |a|，Y6 = 临时寄存器，Y8 = 16 x int16(1)
-//   3) dot1AVX2（1x1 尾列内核）：
+//   4) dot1AVX2（1x1 尾列内核）：
 //      GP:  DI = a, SI = b0, R9 = kPadded, AX = k offset / 返回值
 //      YMM: Y0 = 累加器，Y4/Y5 = a / |a|，Y6 = 临时寄存器，Y8 = 16 x int16(1)
-//   4) quantizeRowAVX2（单行 F32 -> s8 量化，16 floats/iter）：
+//   5) quantizeRowAVX2（单行 F32 -> s8 量化，16 floats/iter）：
 //      GP:  DI = dst, SI = src, CX = k, AX = 常量构造 / 标量尾转换
 //      YMM: Y0/Y1 = 两组 8 floats，Y4 = scale 广播，Y5 = 127.0 广播，Y6 = -127.0 广播
-//   5) dotF32AVX2 / axpyF32AVX2（F32 FMA 内核，32 floats/iter 4 路展开）：
+//   6) dotF32AVX2 / axpyF32AVX2（F32 FMA 内核，32 floats/iter 4 路展开）：
 //      GP:  DI = a/dst, SI = b/x, CX = n
 //      YMM: Y0..Y3 = 4 路累加器/目标向量，Y4..Y7 = 源向量/alpha 广播
 // =============================================================================
+
+// func gemvI8AVX2(a *int8, b *int8, bias *float32, dst *float32, n, kPadded int, invScale float32)
+// 融合 AVX2 GEMV 内核：将整个 N 循环下沉至汇编，按 4 输出行分块（Y0..Y3）计算无饱和 int8 点积，
+// 尾声内联执行 VCVTDQ2PS + VMULPS(invScale) + 可选 VADDPS(bias) 直接写回 dst，
+// N%4 余数由单行尾部处理，消除 M==1 与奇数 M 尾行路径的 Go->Asm 调用开销。
+// 要求 kPadded 为 32 的倍数且 kPadded > 0。
+TEXT ·gemvI8AVX2(SB), NOSPLIT, $0-52
+	MOVQ         a+0(FP), DI
+	MOVQ         b+8(FP), SI
+	MOVQ         bias+16(FP), R10
+	MOVQ         dst+24(FP), R12
+	MOVQ         n+32(FP), CX
+	MOVQ         kPadded+40(FP), R9
+	VBROADCASTSS invScale+48(FP), X15
+
+	CMPQ CX, $0
+	JLE  gemv2_done
+	CMPQ R9, $0
+	JLE  gemv2_done
+
+	// Y8 = 16 x int16(1)（全函数常驻）；R11 = 3 * kPadded
+	VPCMPEQW Y8, Y8, Y8
+	VPSRLW   $15, Y8, Y8
+	LEAQ     (R9)(R9*2), R11
+
+	CMPQ CX, $4
+	JL   gemv2_tail1_check
+
+gemv2_n4_loop:
+	VPXOR Y0, Y0, Y0
+	VPXOR Y1, Y1, Y1
+	VPXOR Y2, Y2, Y2
+	VPXOR Y3, Y3, Y3
+	XORQ  AX, AX
+
+gemv2_n4_kloop:
+	VMOVDQU (DI)(AX*1), Y4
+	VPABSB  Y4, Y5
+
+	// 行 0
+	VMOVDQU    (SI), Y6
+	VPSIGNB    Y4, Y6, Y6
+	VPMADDUBSW Y6, Y5, Y6
+	VPMADDWD   Y8, Y6, Y6
+	VPADDD     Y6, Y0, Y0
+
+	// 行 1
+	VMOVDQU    (SI)(R9*1), Y7
+	VPSIGNB    Y4, Y7, Y7
+	VPMADDUBSW Y7, Y5, Y7
+	VPMADDWD   Y8, Y7, Y7
+	VPADDD     Y7, Y1, Y1
+
+	// 行 2
+	VMOVDQU    (SI)(R9*2), Y6
+	VPSIGNB    Y4, Y6, Y6
+	VPMADDUBSW Y6, Y5, Y6
+	VPMADDWD   Y8, Y6, Y6
+	VPADDD     Y6, Y2, Y2
+
+	// 行 3
+	VMOVDQU    (SI)(R11*1), Y7
+	VPSIGNB    Y4, Y7, Y7
+	VPMADDUBSW Y7, Y5, Y7
+	VPMADDWD   Y8, Y7, Y7
+	VPADDD     Y7, Y3, Y3
+
+	ADDQ $32, SI
+	ADDQ $32, AX
+	CMPQ AX, R9
+	JL   gemv2_n4_kloop
+
+	// 循环后 SI = b_base + kPadded，加 3*kPadded 指向 b_base + 4*kPadded
+	ADDQ R11, SI
+
+	// 水平归约 Y0..Y3 -> X0 = [sum0, sum1, sum2, sum3]
+	VEXTRACTI128 $1, Y0, X9
+	VPADDD       X0, X9, X0
+	VEXTRACTI128 $1, Y1, X10
+	VPADDD       X1, X10, X1
+	VEXTRACTI128 $1, Y2, X11
+	VPADDD       X2, X11, X2
+	VEXTRACTI128 $1, Y3, X12
+	VPADDD       X3, X12, X3
+
+	VPHADDD   X1, X0, X0
+	VPHADDD   X3, X2, X2
+	VPHADDD   X2, X0, X0
+	VCVTDQ2PS X0, X0
+	VMULPS    X15, X0, X0
+	TESTQ     R10, R10
+	JZ        gemv2_n4_nobias
+	VADDPS    (R10), X0, X0
+	ADDQ      $16, R10
+
+gemv2_n4_nobias:
+	VMOVUPS X0, (R12)
+	ADDQ    $16, R12
+	SUBQ    $4, CX
+	CMPQ    CX, $4
+	JGE     gemv2_n4_loop
+
+gemv2_tail1_check:
+	CMPQ CX, $0
+	JLE  gemv2_done
+
+gemv2_n1_loop:
+	VPXOR Y0, Y0, Y0
+	XORQ  AX, AX
+
+gemv2_n1_kloop:
+	VMOVDQU    (DI)(AX*1), Y4
+	VPABSB     Y4, Y5
+	VMOVDQU    (SI), Y6
+	VPSIGNB    Y4, Y6, Y6
+	VPMADDUBSW Y6, Y5, Y6
+	VPMADDWD   Y8, Y6, Y6
+	VPADDD     Y6, Y0, Y0
+	ADDQ       $32, SI
+	ADDQ       $32, AX
+	CMPQ       AX, R9
+	JL         gemv2_n1_kloop
+
+	// 循环后 SI 已指向下一行权重 (b_base + kPadded)
+	VEXTRACTI128 $1, Y0, X9
+	VPADDD       X0, X9, X0
+	VPHADDD      X0, X0, X0
+	VPHADDD      X0, X0, X0
+
+	VCVTDQ2PS X0, X0
+	VMULSS    X15, X0, X0
+	TESTQ     R10, R10
+	JZ        gemv2_n1_nobias
+	VADDSS    (R10), X0, X0
+	ADDQ      $4, R10
+
+gemv2_n1_nobias:
+	VMOVSS X0, (R12)
+	ADDQ   $4, R12
+	DECQ   CX
+	JNZ    gemv2_n1_loop
+
+gemv2_done:
+	VZEROUPPER
+	RET
 
 // func dotI8_2x4AVX2(a0, a1 *int8, b0, b1, b2, b3 *int8, kPadded int, out *int32)
 // 2x4 寄存器分块微内核：计算 2 行 s8 激活 (a0, a1) 与 4 行 s8 权重 (b0..b3) 的 8 个点积，

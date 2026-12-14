@@ -2,7 +2,6 @@ package model
 
 import (
 	"math"
-	"sort"
 
 	"bergamot-go/internal/kernels"
 	"bergamot-go/internal/shortlist"
@@ -193,11 +192,29 @@ func (m *Model) decodeGreedyWithWorkspace(cache *EncoderCache, eosID int32, maxS
 	return out, totalScore
 }
 
+// beamNode 是存放在 Workspace.beamNodes 平面数组中的回溯树节点，
+// 使 beam search 全程无需为每个候选假设分配 []int32 切片，仅在搜索结束时回溯物化最优译文一次。
+type beamNode struct {
+	parent int32 // 父节点下标，-1 表示空前缀根
+	tokID  int32
+}
+
 type beamHyp struct {
-	tokens    []int32
-	score     float64
-	normScore float64
-	state     *DecoderState
+	nodeIdx   int32   // 指向 ws.beamNodes 中末尾 token 节点（-1 表示空序列）
+	length    int     // 已生成 token 数
+	lastTok   int32   // 最近生成的 token ID（供下一步 DecoderStepBatch 使用）
+	score     float64 // 累计对数概率
+	normScore float64 // 长度归一化得分（完结假设有效）
+	stateIdx  int     // 对应 ws.beamStatePool 中的槽位下标
+}
+
+type beamCand struct {
+	parentNode int32
+	length     int
+	tokID      int32
+	score      float64
+	stateIdx   int
+	cloneFrom  int
 }
 
 type scoredTok struct {
@@ -218,45 +235,44 @@ func (m *Model) decodeBeamWithWorkspace(cache *EncoderCache, eosID int32, maxSte
 		vocabOut = len(activeIdx)
 	}
 
-	active := []beamHyp{
-		{
-			tokens: nil,
-			score:  0,
-			state:  m.NewDecoderState(),
-		},
-	}
-	finished := make([]beamHyp, 0, beamSize*2)
+	ws.ensureBeamPool(beamSize, m.DecDepth, m.DimEmb)
+	clear(ws.beamStateSlabs[0])
+
+	active := ws.beamActive[:0]
+	active = append(active, beamHyp{
+		nodeIdx:  -1,
+		length:   0,
+		lastTok:  0,
+		score:    0,
+		stateIdx: 0,
+	})
+	nextActive := ws.beamNext[:0]
+	finished := ws.beamFinished[:0]
+	nodes := ws.beamNodes[:0]
+	candidates := ws.beamCands[:0]
+
 	kCap := beamSize * 2
 	if cap(ws.topK) < kCap {
 		ws.topK = make([]scoredTok, 0, kCap)
 	}
 	topK := ws.topK[:0]
 
-	if cap(ws.beamStates) < beamSize {
-		ws.beamStates = make([]*DecoderState, beamSize)
-	}
-	if cap(ws.beamPrevTokens) < beamSize {
-		ws.beamPrevTokens = make([]int32, beamSize)
-	}
+	used := ws.beamStateUsed[:beamSize]
 
 	for step := 0; step < maxSteps && len(active) > 0; step++ {
 		B := len(active)
 		beams := ws.beamStates[:B]
 		prevTokens := ws.beamPrevTokens[:B]
 		for bi := 0; bi < B; bi++ {
-			beams[bi] = active[bi].state
-			if len(active[bi].tokens) > 0 {
-				prevTokens[bi] = active[bi].tokens[len(active[bi].tokens)-1]
-			} else {
-				prevTokens[bi] = 0
-			}
+			beams[bi] = ws.beamStatePool[active[bi].stateIdx]
+			prevTokens[bi] = active[bi].lastTok
 		}
 
 		// 将全部 B 个活跃假设合并为单次 M = B 批量前向计算，
 		// 原地更新 beams[bi] 的 SSRU 状态并返回 [B * vocabOut] logits。
 		allLogits := m.DecoderStepBatch(beams, prevTokens, step, cache, activeIdx, ws)
 
-		candidates := make([]beamHyp, 0, B*beamSize)
+		candidates = candidates[:0]
 		k := beamSize * 2
 		if k > vocabOut {
 			k = vocabOut
@@ -296,28 +312,25 @@ func (m *Model) decodeBeamWithWorkspace(cache *EncoderCache, eosID int32, maxSte
 				sortScoredToks(topK)
 			}
 
-			nextState := hyp.state
 			for _, cand := range topK {
 				newScore := hyp.score + cand.lp
 				if cand.tokID == eosID {
-					tokCopy := make([]int32, len(hyp.tokens))
-					copy(tokCopy, hyp.tokens)
 					// 长度归一化计入 EOS（len+1），与 Marian --normalize 保持一致。
-					norm := newScore / math.Pow(float64(len(hyp.tokens)+1), lengthPenalty)
+					norm := newScore / math.Pow(float64(hyp.length+1), lengthPenalty)
 					finished = append(finished, beamHyp{
-						tokens:    tokCopy,
+						nodeIdx:   hyp.nodeIdx,
+						length:    hyp.length,
 						score:     newScore,
 						normScore: norm,
 					})
 					continue
 				}
-				tokCopy := make([]int32, len(hyp.tokens)+1)
-				copy(tokCopy, hyp.tokens)
-				tokCopy[len(hyp.tokens)] = cand.tokID
-				candidates = append(candidates, beamHyp{
-					tokens: tokCopy,
-					score:  newScore,
-					state:  nextState,
+				candidates = append(candidates, beamCand{
+					parentNode: hyp.nodeIdx,
+					length:     hyp.length + 1,
+					tokID:      cand.tokID,
+					score:      newScore,
+					stateIdx:   hyp.stateIdx,
 				})
 			}
 		}
@@ -326,60 +339,109 @@ func (m *Model) decodeBeamWithWorkspace(cache *EncoderCache, eosID int32, maxSte
 			break
 		}
 
-		sort.Slice(candidates, func(i, j int) bool {
-			return candidates[i].score > candidates[j].score
-		})
+		sortBeamCands(candidates)
 		if len(candidates) > beamSize {
 			candidates = candidates[:beamSize]
 		}
 
-		// 写时克隆 (copy-on-branch)：同一父假设扩展出的多个保留分支在下一步原地更新前
-		// 必须拥有各自独立的 DecoderState。
-		seen := make(map[*DecoderState]bool, len(candidates))
+		// 池化写时复制 (pooled copy-on-branch)：
+		// 1) 首遍标记每个唯一父状态槽位为已占用（首条子分支原地保留该槽位），其余分支记录 cloneFrom；
+		// 2) 次遍将需要分叉的分支复制到空闲槽位，全程零堆分配且保证不覆盖尚未复制的父状态。
+		clear(used)
 		for i := range candidates {
-			if seen[candidates[i].state] {
-				candidates[i].state = candidates[i].state.Clone()
+			srcSlot := candidates[i].stateIdx
+			if !used[srcSlot] {
+				used[srcSlot] = true
+				candidates[i].cloneFrom = -1
 			} else {
-				seen[candidates[i].state] = true
+				candidates[i].cloneFrom = srcSlot
+				candidates[i].stateIdx = -1
 			}
 		}
-		active = candidates
+		freeSlot := 0
+		for i := range candidates {
+			if candidates[i].stateIdx >= 0 {
+				continue
+			}
+			for used[freeSlot] {
+				freeSlot++
+			}
+			used[freeSlot] = true
+			copy(ws.beamStateSlabs[freeSlot], ws.beamStateSlabs[candidates[i].cloneFrom])
+			candidates[i].stateIdx = freeSlot
+		}
+
+		// 仅为保留的 <= beamSize 条活跃分支写入回溯树节点，并交换 active / nextActive 缓冲。
+		nextActive = nextActive[:0]
+		for i := range candidates {
+			c := &candidates[i]
+			nodeIdx := int32(len(nodes))
+			nodes = append(nodes, beamNode{
+				parent: c.parentNode,
+				tokID:  c.tokID,
+			})
+			nextActive = append(nextActive, beamHyp{
+				nodeIdx:  nodeIdx,
+				length:   c.length,
+				lastTok:  c.tokID,
+				score:    c.score,
+				stateIdx: c.stateIdx,
+			})
+		}
+		active, nextActive = nextActive, active
 
 		// 早停剪枝：当已收集至少 beamSize 条完结假设，且当前最优活跃假设即使后续零代价
 		// 也无法超越第 beamSize 名完结假设的归一化得分时提前终止搜索。
 		if len(finished) >= beamSize {
-			sort.Slice(finished, func(i, j int) bool {
-				return finished[i].normScore > finished[j].normScore
-			})
+			sortBeamHypsByNorm(finished)
 			worstFinished := finished[beamSize-1].normScore
-			bestPossible := active[0].score / math.Pow(float64(len(active[0].tokens)+1), lengthPenalty)
+			bestPossible := active[0].score / math.Pow(float64(active[0].length+1), lengthPenalty)
 			if bestPossible <= worstFinished {
 				break
 			}
 		}
 	}
 
+	// 将扩容后的底层切片写回 Workspace，供后续调用复用容量。
+	ws.beamActive = active[:0]
+	ws.beamNext = nextActive[:0]
+	ws.beamCands = candidates[:0]
+	ws.beamFinished = finished[:0]
+	ws.beamNodes = nodes[:0]
+
 	if len(finished) > 0 {
-		sort.Slice(finished, func(i, j int) bool {
-			return finished[i].normScore > finished[j].normScore
-		})
-		return finished[0].tokens, finished[0].normScore
+		sortBeamHypsByNorm(finished)
+		return materializeBeamTokens(nodes, finished[0].nodeIdx, finished[0].length), finished[0].normScore
 	}
 
 	if len(active) > 0 {
 		bestIdx := 0
-		bestNorm := active[0].score / math.Pow(float64(len(active[0].tokens)+1), lengthPenalty)
+		bestNorm := active[0].score / math.Pow(float64(active[0].length+1), lengthPenalty)
 		for i := 1; i < len(active); i++ {
-			norm := active[i].score / math.Pow(float64(len(active[i].tokens)+1), lengthPenalty)
+			norm := active[i].score / math.Pow(float64(active[i].length+1), lengthPenalty)
 			if norm > bestNorm {
 				bestNorm = norm
 				bestIdx = i
 			}
 		}
-		return active[bestIdx].tokens, bestNorm
+		return materializeBeamTokens(nodes, active[bestIdx].nodeIdx, active[bestIdx].length), bestNorm
 	}
 
 	return nil, 0
+}
+
+// materializeBeamTokens 从回溯树反向还原最终胜出假设的独立 []int32 切片（不与 Workspace 共享内存）。
+func materializeBeamTokens(nodes []beamNode, nodeIdx int32, length int) []int32 {
+	if length <= 0 || nodeIdx < 0 {
+		return nil
+	}
+	out := make([]int32, length)
+	cur := nodeIdx
+	for i := length - 1; i >= 0 && cur >= 0; i-- {
+		out[i] = nodes[cur].tokID
+		cur = nodes[cur].parent
+	}
+	return out
 }
 
 func logSoftmaxInPlace(x []float32) {
@@ -402,10 +464,43 @@ func logSoftmaxInPlace(x []float32) {
 	}
 }
 
+// sortScoredToks 使用零分配插入排序按 lp 降序排列小规模 top-k 切片。
 func sortScoredToks(s []scoredTok) {
-	sort.Slice(s, func(i, j int) bool {
-		return s[i].lp > s[j].lp
-	})
+	for i := 1; i < len(s); i++ {
+		key := s[i]
+		j := i - 1
+		for j >= 0 && s[j].lp < key.lp {
+			s[j+1] = s[j]
+			j--
+		}
+		s[j+1] = key
+	}
+}
+
+// sortBeamCands 使用零分配插入排序按 score 降序排列候选分支。
+func sortBeamCands(s []beamCand) {
+	for i := 1; i < len(s); i++ {
+		key := s[i]
+		j := i - 1
+		for j >= 0 && s[j].score < key.score {
+			s[j+1] = s[j]
+			j--
+		}
+		s[j+1] = key
+	}
+}
+
+// sortBeamHypsByNorm 使用零分配插入排序按 normScore 降序排列完结假设。
+func sortBeamHypsByNorm(s []beamHyp) {
+	for i := 1; i < len(s); i++ {
+		key := s[i]
+		j := i - 1
+		for j >= 0 && s[j].normScore < key.normScore {
+			s[j+1] = s[j]
+			j--
+		}
+		s[j+1] = key
+	}
 }
 
 func containsInt32(slice []int32, target int32) bool {

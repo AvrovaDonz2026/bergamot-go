@@ -1,6 +1,6 @@
 # bergamot-go 架构设计文档
 
-本文档全面阐述 **bergamot-go** —— 纯 Go（`CGO_ENABLED=0`）实现的 Firefox Translations（Bergamot / Marian NMT）CPU 离线神经机器翻译推理引擎的整体架构、二进制协议、计算图、三大 CPU SIMD 汇编后端的数学证明、并发内存池模型及二次开发指南。
+本文档全面阐述 **bergamot-go (v4)** —— 纯 Go（`CGO_ENABLED=0`）实现的 Firefox Translations（Bergamot / Marian NMT）CPU 离线神经机器翻译推理引擎的整体架构、二进制协议、计算图、**5 级 CPU SIMD 汇编后端矩阵**（x86-64 `avx512`/`avx2` + ARM64 `i8mm`/`neon`/`neon-base`）的数学证明、QEMU 跨架构验证体系、并发内存池模型及二次开发指南。
 
 ---
 
@@ -13,7 +13,7 @@ Firefox Translations（基于 Bergamot Project 与 Marian NMT）的蒸馏学生�
 对于此类轻量级 CPU 推理负载，传统 C++/CGo 绑定方案往往面临跨平台交叉编译工具链复杂（`glibc`/`musl`/macOS SDK 依赖）、CGo 每次边界调用约 40–100ns 的栈切换开销以及内存生命周期割裂等问题。采用 **纯 Go + Go Plan 9 汇编内核（`CGO_ENABLED=0`）** 带来以下工程优势：
 
 1. **零 CGo 单二进制静态交付**：无需 C++ 编译器、ONNX Runtime 或 SentencePiece C++ 库，单条 `CGO_ENABLED=0 GOOS=... GOARCH=... go build` 即可产出静态可执行文件，一键交叉编译至 Linux/macOS/Windows 的 `amd64` 与 `arm64` 平台。
-2. **原生汇编直达硬件峰值**：通过 Go 汇编（`.s`）+ `//go:noescape` 直接调用 x86-64 **AVX-512 VNNI**、**AVX2** 与 ARM64 **NEON DotProd (`SDOT`)** 指令，调用开销等同于普通函数调用（无 CGo 调度器切换），寄存器分块微内核可逼近 CPU 内存带宽与 MAC 吞吐极限。
+2. **原生汇编直达硬件峰值**：通过 Go 汇编（`.s`）+ `//go:noescape` 直接调用 x86-64 **AVX-512 VNNI**、**AVX2** 与 ARM64 **I8MM (`SMMLA`)**、**NEON DotProd (`SDOT`)**、**ARMv8.0 NEON Baseline (`SMULL`/`SMLAL` + `SADALP`)** 指令，调用开销等同于普通函数调用（无 CGo 调度器切换），寄存器分块微内核可逼近 CPU 内存带宽与 MAC 吞吐极限。
 3. **Goroutine 与内存池天然契合多句高并发**：NMT 服务场景下，单句输入通常仅 10–60 tokens，与其在单句内部做细粒度多线程同步（易引入屏障与 L1/L2 Cache 抖动），不如采用 **单句单线程 + 句级/批级 Goroutine Worker Pool + `sync.Pool` Workspace**，实现近线性的多核吞吐扩展。
 4. **极简依赖面**：全仓库除 `golang.org/x/sys/cpu`（用于运行时 CPU 指令集探测）外零外部依赖；Marian `.bin`、SentencePiece Protobuf、BinaryShortlist、gzip 模型下载与 HTTP 服务全部由 Go 标准库与自研解析器完成。
 
@@ -50,12 +50,14 @@ flowchart TD
         SL["internal/shortlist (BinaryShortlist CSR 裁剪)"]
     end
 
-    subgraph Kernels["底层计算内核 (internal/kernels)"]
+    subgraph Kernels["底层计算内核 (internal/kernels: 5 级 SIMD 矩阵)"]
         DISP["CPU 特性探测与动态分发 (dispatch_*.go)"]
-        AVX512["AVX-512 VNNI (dotU8S8_4x4AVX512 + F32 FMA)"]
-        AVX2["AVX2 (dotI8_2x4AVX2 + F32 FMA)"]
-        NEON["ARM64 NEON (dotI8_4x4NEON SDOT + VFMLA)"]
-        GEN["Generic 纯 Go 回退后端"]
+        AVX512["x86-64 avx512 (VNNI 4x4 + SIMD Quant/LN/ReLU/F32)"]
+        AVX2["x86-64 avx2 (2x4 零饱和 + SIMD Quant/LN/ReLU/F32)"]
+        I8MM["ARM64 i8mm (ARMv8.6 SMMLA 4x4, 32 MAC/指令)"]
+        NEON["ARM64 neon (ARMv8.2 SDOT 4x4, 16 MAC/指令)"]
+        NEONBASE["ARM64 neon-base (ARMv8.0 SMULL/SMLAL + SADALP)"]
+        GEN["generic 纯 Go 参考回退后端"]
     end
 
     CLI --> ENG
@@ -79,7 +81,9 @@ flowchart TD
     DEC --> DISP
     DISP --> AVX512
     DISP --> AVX2
+    DISP --> I8MM
     DISP --> NEON
+    DISP --> NEONBASE
     DISP --> GEN
 ```
 
@@ -182,8 +186,8 @@ flowchart TD
 2. **每层 Encoder（`EncDepth` 通常为 6，Post-Norm `"dan"`）**：
    - 一次批处理（$M = S$）投影 $Q, K, V = X W_q, X W_k, X W_v$（触发 `4×4` / `2×4` SIMD 寄存器分块微内核）。
    - 多头自注意力按头循环调用 SIMD `DotF32`（缩放 $1/\sqrt{d_h}$）、`SoftmaxInPlace` 与 `AxpyF32`。
-   - 输出投影 + 残差 + `LayerNorm`（`eps = 1e-5`，内部以 `float64` 累加均值与方差以防精度退化）。
-   - 前馈网络：`W1` → 激活（`ReLU` 或 `Swish` `x * FastSigmoidF32(x)`）→ `W2` + 残差 + `LayerNorm`。
+   - 输出投影 + 残差 + `LayerNorm`（`eps = 1e-5`，内部以 `float64` 累加均值与方差以防精度退化，在 x86-64 上由 SIMD `LayerNorm` 加速）。
+   - 前馈网络：`W1` → 激活（SIMD `ReLU` 或 `Swish` `x * FastSigmoidF32(x)`）→ `W2` + 残差 + `LayerNorm`。
 
 ### 4.2 N 层 SSRU Decoder 与 Cross-Attention KV Cache
 
@@ -206,15 +210,31 @@ Firefox/Bergamot 学生模型使用 **SSRU（Simpler Simple Recurrent Unit）** 
   - 支持将同一解码步的 $B$ 个活跃假设（Active Hypotheses）统一推进并做 `logSoftmaxInPlace` 与 Top-$2B$ 筛选（采用小容量插入排序，避免全词表排序）。
   - **写时按需克隆状态**：单步内先就地更新父假设的 `DecoderState`，仅当多个幸存子假设共享同一父状态指针时才调用 `state.Clone()`（整块 `slab` 连续拷贝），最小化内存分配。
   - **Marian 长度归一化与早停**：完整假设按 $\text{score} / (\text{len} + 1)^{\alpha}$ 归一化（含 `EOS`，与 Marian `--normalize` 一致）；当已完成假设数 $\ge B$ 且当前最优活跃假设的理论最高归一化分 $\le$ 第 $B$ 名已完成假设分时提前结束搜索。
-  - **批处理优化方向（Batched Beam）**：由于所有活跃束共享同一 `EncoderCache`，将 $B$ 个束的 $x_t$ 堆叠为 `[B, D]` 矩阵送入 `MatMulI8(M=B)` 可直接命中 AVX-512 / NEON 的 `4×4` 微内核（当 $B=4$ 时权重访存带宽直接降至原来的 $1/4$）。
+  - **批处理优化方向（Batched Beam）**：由于所有活跃束共享同一 `EncoderCache`，将 $B$ 个束的 $x_t$ 堆叠为 `[B, D]` 矩阵送入 `MatMulI8(M=B)` 可直接命中 AVX-512 / I8MM / NEON 的 `4×4` 微内核（当 $B=4$ 时权重访存带宽直接降至原来的 $1/4$）。
 
 ---
 
-## 5. 三大 CPU SIMD 后端设计与数学证明
+## 5. 五级 CPU SIMD 后端设计与数学证明
 
-### 5.1 统一内存布局：64B 对齐 `[N, KPadded]` 与 O(1) Shortlist 抽行
+### 5.1 5 级 CPU SIMD 矩阵与统一内存布局
 
-所有后端共享 `kernels.PackedMatrix` 布局：
+v4 构建了覆盖主流 x86-64 与 ARM64 处理器的 **5 级（5-tier）CPU SIMD 后端矩阵**（外加纯 Go `generic` 参考回退），包初始化时通过 `golang.org/x/sys/cpu` 按从强到弱的优先级自动分发，也可通过 `-backend` 显式指定：
+
+- **x86-64 (`amd64`) 分发链**：
+  `avx512`（AVX-512 VNNI `4×4` + SIMD `QuantizeF32` / `LayerNorm` / `ReLU` / `DotF32` / `AxpyF32`）→ `avx2`（AVX2 `2×4` + SIMD `QuantizeF32` / `LayerNorm` / `ReLU` / `DotF32` / `AxpyF32`）→ `generic`
+- **ARM64 (`arm64`) 分发链**：
+  `i8mm`（ARMv8.6-A `SMMLA` `2×8×8×2` = 32 MAC/指令，`4×4` 寄存器分块）→ `neon`（ARMv8.2-A `SDOT` `4×4`）→ `neon-base`（ARMv8.0-A `SMULL`/`SMLAL` + `SADALP` 兜底）→ `generic`
+
+| 架构 | 后端名称 | 目标 ISA 扩展 | 核心 INT8 指令 | 配套 SIMD 算子 | 典型硬件 |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **x86-64** | `avx512` | AVX-512 F/BW/VL/VNNI | `VPDPBUSD` (`4×4`) | `QuantizeF32` / `LayerNorm` / `ReLU` / `DotF32` / `AxpyF32` | Intel Xeon Ice/Sapphire Rapids, AMD Zen 4/5 |
+| **x86-64** | `avx2` | AVX2 + FMA | `VPABSB`+`VPSIGNB`+`VPMADDUBSW` (`2×4`) | `QuantizeF32` / `LayerNorm` / `ReLU` / `DotF32` / `AxpyF32` | Intel Haswell+, AMD Zen 1–3 |
+| **ARM64** | `i8mm` | ARMv8.6-A `FEAT_I8MM` | `SMMLA` (`2×8×8×2`, `4×4`) | `QuantizeF32` / `DotF32` / `AxpyF32` (NEON) | Apple M2/M3/M4, AWS Graviton 3/4, Neoverse N2/V1/V2 |
+| **ARM64** | `neon` | ARMv8.2-A `FEAT_DotProd` | `SDOT` (`4×4`) | `QuantizeF32` / `DotF32` / `AxpyF32` (NEON) | Apple M1, AWS Graviton 2, Neoverse N1, Cortex-A76 |
+| **ARM64** | `neon-base` | ARMv8.0-A Baseline NEON | `SMULL`/`SMLAL` + `SADALP` | `QuantizeF32` / `DotF32` / `AxpyF32` (NEON) | Cortex-A53 / A57 / A72, Raspberry Pi 3/4 |
+| **通用** | `generic` | 纯 Go（任意架构） | 标量 `int32` 累加 | 纯 Go 参考实现 | 兜底与数值对齐基准（Oracle） |
+
+所有 5 个 SIMD 后端共享 `kernels.PackedMatrix` 内存布局：
 
 ```go
 type PackedMatrix struct {
@@ -227,15 +247,15 @@ type PackedMatrix struct {
 ```
 
 为何采用 `[N, KPadded]` 行主序（而非 BLAS 传统的 panel-packed 复杂交错布局）？
-1. **对齐友好**：`Align64Int8` 保证首地址 64 字节对齐，且 `KPadded` 为 64 的倍数，因此**任意第 $n$ 行首地址 `&Data[n*KPadded]` 天然对齐到 64B Cache Line 边界**，同时满足 AVX-512（64B）、AVX2（32B）与 NEON（16B）对齐要求，且循环尾部无需标量余数分支。
+1. **对齐友好**：`Align64Int8` 保证首地址 64 字节对齐，且 `KPadded` 为 64 的倍数，因此**任意第 $n$ 行首地址 `&Data[n*KPadded]` 天然对齐到 64B Cache Line 边界**，同时满足 AVX-512（64B）、AVX2（32B）与 ARM64 NEON/I8MM（16B/8B）对齐要求，且循环尾部无需标量余数分支。
 2. **O(1) Shortlist 零拷贝抽行**：在 `MatMulI8Shortlist` 中，对任意稀疏词表索引 `activeIdx[i..i+3]`，只需直接取 4 个行指针 `&Data[n0*KPadded] ... &Data[n3*KPadded]` 传入同一个 `4×4` / `2×4` 微内核，**无需在线重新打包权重子矩阵**，实现 $O(1)$ 零拷贝索引。
-3. **全局钳位 `-128 -> -127`**：`packWeightsCommon` 在打包期将权重中的 `-128` 钳位为 `-127`，使所有权重严格落在 $[-127, 127]$，从源头杜绝 AVX2 `VPMADDUBSW` 饱和溢出风险。
+3. **全局钳位 `-128 -> -127`**：`packWeightsCommon` 在打包期将权重中的 `-128` 钳位为 `-127`，使所有权重严格落在 $[-127, 127]$，从源头杜绝 AVX2 `VPMADDUBSW` 饱和溢出风险，并保证所有后端在相同输入下产生位精确一致（bit-exact）的整型点积。
 
 ### 5.2 AVX-512 VNNI：`VPDPBUSD` + `^0x80` + `ColSum` 数学证明
 
 x86-64 AVX-512 VNNI 的核心整数乘累加指令 `VPDPBUSD zmm_acc, zmm_u8, zmm_s8` 要求第一操作数为**无符号字节 `uint8`**，第二操作数为**有符号字节 `int8`**，单条指令完成 64 组 8-bit 乘加并直接累加到 16 个 `int32` 通道中。
 
-而我们的量化激活 $a_k \in [-127, 127]$ 为有符号 `int8`。在 `avx512Backend.QuantizeF32` 中，我们对每个量化后的有效字节执行按位异或 `0x80`：
+而我们的量化激活 $a_k \in [-127, 127]$ 为有符号 `int8`。在 `avx512Backend.QuantizeF32` 中，通过 SIMD 量化内核对每个量化后的有效字节执行按位异或 `0x80`：
 $$\tilde{a}_k = \text{uint8}(a_k) \oplus \text{0x80} = a_k + 128 \in [1, 255]$$
 （对于 $k \ge K$ 的填充区，`a` 与 `b` 均清零为 `0`，因此 $0 \times 0 = 0$ 不影响结果。）
 
@@ -245,7 +265,7 @@ $$\sum_{k=0}^{K-1} \tilde{a}_k \cdot b_{n,k} = \sum_{k=0}^{K-1} (a_k + 128) \cdo
 移项即得精确的有符号点积：
 $$\sum_{k=0}^{K-1} a_k b_{n,k} = \text{VPDPBUSD}(\tilde{a}, b_n) - \underbrace{128 \sum_{k=0}^{K-1} b_{n,k}}_{\text{ColSum}[n]}$$
 
-由于 `ColSum[n] = sum << 7` 已在模型加载阶段预计算完毕，推理热循环内部**零额外补偿指令**，仅在微内核归约写回 `float32` 前执行一次标量减法 `acc - colSum[n]`。
+由于 `ColSum[n] = sum << 7` 已在模型加载阶段预计算完毕，推理热循环内部**零额外补偿指令**，仅在微内核归约写回 `float32` 前执行一次标量减法 `acc - colSum[n]`。同时，AVX-512 后端提供 16-lane 512-bit SIMD `QuantizeF32`、`LayerNorm`、`ReLU`、`DotF32` 与 `AxpyF32`，全链路消除标量瓶颈。
 
 ### 5.3 AVX2：`VPABSB + VPSIGNB + VPMADDUBSW` 零饱和证明
 
@@ -260,37 +280,88 @@ $$|a_k| \cdot \hat{b}_k = |a_k| \cdot (\text{sign}(a_k) \cdot b_k) = a_k \cdot b
 - 因此相邻两对乘积之和的极值严格有界：
   $$\left| |a_{2j}| \hat{b}_{2j} + |a_{2j+1}| \hat{b}_{2j+1} \right| \le 2 \times 127 \times 127 = 32{,}258 < 32{,}767 = 2^{15} - 1$$
 - 该上界严格小于 `int16` 最大值 `32,767`（下界 $-32{,}258 > -32{,}768$），**数学上保证 `VPMADDUBSW` 永不发生饱和截断**。
-- 随后立即用 `VPMADDWD` 乘以常量向量 `Y15 = [1, 1, ..., 1]` 将 16 个 `int16` 精确扩宽并两两相加为 8 个 `int32`，再通过 `VPADDD` 累加至 `Y0..Y7`。
+- 随后立即用 `VPMADDWD` 乘以常量向量 `Y15 = [1, 1, ..., 1]` 将 16 个 `int16` 精确扩宽并两两相加为 8 个 `int32`，再通过 `VPADDD` 累加至 `Y0..Y7`。配合 8-lane 256-bit SIMD `QuantizeF32`、`LayerNorm`、`ReLU`、`DotF32` 与 `AxpyF32`，在无 AVX-512 的 x86-64 处理器上同样保持极高推理吞吐。
 
-### 5.4 ARM64 NEON：`SDOT` 原生有符号乘累加
+### 5.4 ARM64 三级后端：`i8mm` (`SMMLA`) → `neon` (`SDOT`) → `neon-base` (`SMULL`/`SMLAL` + `SADALP`)
 
-ARMv8.2-A `FEAT_DotProd` 提供原生的有符号 8-bit 点积累加指令 `SDOT Vd.4S, Vn.16B, Vm.16B`，单条指令直接计算 16 组 `int8 × int8` 并累加到 4 个 `int32` 通道中，既无需 AVX-512 的 `^0x80`/`ColSum` 补偿，也无需 AVX2 的 `VPABSB`/`VPSIGNB` 符号搬移。
+ARM64 生态横跨 ARMv8.0 到 ARMv8.6+ 多代微架构。v4 为 ARM64 构建了完整的三级汇编后端，确保从树莓派 3（Cortex-A53）到 Apple Silicon M2–M4 / AWS Graviton 3–4 均可自动命中硬件最优指令。
 
-由于 Go 1.24 的 ARM64 汇编器尚未内置 `SDOT` 助记符，`internal/kernels/dot_neon_arm64.s` 通过精确的 32-bit 机器码宏直接编码：
+#### (1) `i8mm`：ARMv8.6-A `FEAT_I8MM` `SMMLA`（32 MAC/指令，`4×4` 分块）
+
+ARMv8.6-A 引入的 `FEAT_I8MM`（Int8 Matrix Multiplication）提供原生矩阵乘累加指令 `SMMLA Vd.4S, Vn.16B, Vm.16B`，单条指令直接完成一个 **$2 \times 8$ 有符号 `int8` 矩阵与一个 $8 \times 2$ 有符号 `int8` 矩阵的乘累加**，产生一个 **$2 \times 2$ 的 `int32` 输出分块**，吞吐达 **$2 \times 2 \times 8 = 32\text{ MAC/指令}$**（是 `SDOT` 16 MAC/指令的 **2×**）。
+
+由于 Go 汇编器尚未内置 `SMMLA` 助记符，我们通过精确的 32-bit A64 机器码宏直接发射：
+```text
+SMMLA Vd.4S, Vn.16B, Vm.16B = 0x4e80a400 | (Rm << 16) | (Rn << 5) | Rd
+```
+
+**输入/输出 `2×2` Tile 内存与寄存器布局**：
+- **左操作数 `Vn.16B`**（激活 $2\times 8$ 分块）：低 64 位 `D[0]` 存放激活行 $a_0[k..k+7]$，高 64 位 `D[1]` 存放激活行 $a_1[k..k+7]$。
+- **右操作数 `Vm.16B`**（权重 $2\times 8$，等价于 $8\times 2$ 转置分块）：低 64 位 `D[0]` 存放权重行 $b_0[k..k+7]$，高 64 位 `D[1]` 存放权重行 $b_1[k..k+7]$。
+- **累加器 `Vd.4S`**（输出 $2\times 2$ `int32` 分块）：4 个 32-bit lane 按行主序直接对应 4 个独立点积：
+
+```text
+Vd.4S (128-bit) = [ S[0],              S[1],              S[2],              S[3]              ]
+                = [ dot(a0, b0),       dot(a0, b1),       dot(a1, b0),       dot(a1, b1)       ]
+                    └── 行 0, 列 0 ──┘ └── 行 0, 列 1 ──┘ └── 行 1, 列 0 ──┘ └── 行 1, 列 1 ──┘
+```
+
+**`4×4` 寄存器分块优势**：
+- 将 4 行激活分组为 2 对 $(a_0, a_1)$、$(a_2, a_3)$，将 4 行权重分组为 2 对 $(b_0, b_1)$、$(b_2, b_3)$。
+- 每轮沿 $K$ 方向推进 8 字节（或 2 路展开推进 16 字节），仅需 **4 条 `SMMLA` 指令** 与 **4 个 `int32` 累加器寄存器**（每个持有 `2×2` 共 4 个点积）即可完成全部 16 个输出元素的乘累加。
+- 相比 `SDOT` 需要 16 个累加器寄存器 + 12 条 `VADDP` 水平归约，`SMMLA` 在循环结束时每个 `S[0..3]` 已是完整标量点积，只需通过 `VTRN`/`VZIP`/`VST1` 将 4 个 `2×2` 分块拼回行主序 `[4][4]` 即可直接写回，**彻底消除水平归约开销**且保持 4× 权重复用率。
+
+#### (2) `neon`：ARMv8.2-A `FEAT_DotProd` `SDOT`（16 MAC/指令，`4×4` 分块）
+
+在不支持 `FEAT_I8MM` 但支持 `FEAT_DotProd` 的 ARMv8.2+ 处理器（如 Neoverse N1、Apple M1、Cortex-A76）上，分发至 `neon` 后端。`SDOT Vd.4S, Vn.16B, Vm.16B` 单条指令完成 16 组 `int8 × int8` 乘累加至 4 个 `int32` lane：
 ```text
 SDOT Vd.4S, Vn.16B, Vm.16B = 0x4e809400 | (Rm << 16) | (Rn << 5) | Rd
 ```
-循环结束时使用两级 `VADDP`（Pairwise Add）对 4 个累加器并行水平归约并一次性 `VST1.P` 写回 16 字节。
+微内核 `dotI8_4x4NEON` 使用 `V0..V15` 作为 16 个累加器（`4×4` 寄存器分块，零寄存器溢出），循环结束后经两级 `VADDP` 成对水平归约并一次性 `VST1.P` 写回。
 
-### 5.5 寄存器分块（`4×4` / `2×4`）与带宽收益
+#### (3) `neon-base`：ARMv8.0-A 基线 NEON 兜底（`SMULL`/`SMLAL` + `SADALP`）
 
-在 Encoder（$M = S$）及 Batched Beam（$M = B$）场景中，若退化为逐行矩阵-向量乘（`dot4`），每个权重矩阵需被重复读取 $M$ 次。寄存器分块微内核在单次内层循环中同时载入多行激活与 4 行权重，将权重访存带宽削减为原来的 $1/M_r$：
+对于缺少 `FEAT_DotProd` 的 ARMv8.0-A 处理器（如 Cortex-A53、Cortex-A57、Cortex-A72），若直接退回纯 Go `generic` 会损失数倍性能。`neon-base` 仅使用所有 ARMv8-A 处理器强制具备的基础 Advanced SIMD 指令：
+- 利用 `SMULL`（低 8 字节有符号 `int8 × int8 → 8 × int16`）与 `SMLAL2`（高 8 字节有符号 `int8 × int8` 累加至 `8 × int16`）在 16-bit 宽累加器中完成 16 组乘加（因输入钳位在 $[-127, 127]$，2 组乘积和 $\le 32{,}258 < 32{,}767$，单次 `SMULL` + `SMLAL2` 严格不溢出）。
+- 立即调用 **`SADALP`**（Signed Add and Accumulate Long Pairwise）将 `8 × int16` 两两相加并符号扩展累加到 `4 × int32` 累加器中，既保证零溢出又在老款 ARM64 芯片上获得完整矢量加速。
 
-| 后端 | 微内核函数 | 分块尺寸 ($M_r \times N_r$) | 累加器寄存器 | 每次迭代步长 & MAC 数 | 权重复用率 | 溢出情况 |
+### 5.5 寄存器分块对比与带宽收益
+
+在 Encoder（$M = S$）及 Batched Beam（$M = B$）场景中，寄存器分块微内核在单次内层循环中同时载入多行激活与 4 行权重，将权重访存带宽削减为原来的 $1/M_r$：
+
+| 后端 | 目标 ISA | 分块尺寸 ($M_r \times N_r$) | 累加器寄存器 | 核心指令 MAC/指令 | 权重复用率 | 溢出情况 |
 | :--- | :--- | :---: | :--- | :---: | :---: | :---: |
-| **AVX-512 VNNI** | `dotU8S8_4x4AVX512` | `4 × 4` | `Z0..Z15` (16×512b) | `64B` / **1,024 MAC** | **4×** | 零溢出 |
-| **AVX2** | `dotI8_2x4AVX2` | `2 × 4` | `Y0..Y7` (8×256b) | `32B` / **256 MAC** | **2×** | 零溢出（16 个 YMM 精确配额） |
-| **ARM64 NEON** | `dotI8_4x4NEON` | `4 × 4` | `V0..V15` (16×128b) | `16B` / **256 MAC** | **4×** | 零溢出（32 个 V 寄存器充裕） |
+| **`avx512`** | x86-64 AVX-512 VNNI | `4 × 4` | `Z0..Z15` (16×512b) | **64 MAC/指令** (`VPDPBUSD`) | **4×** | 零溢出 |
+| **`avx2`** | x86-64 AVX2 + FMA | `2 × 4` | `Y0..Y7` (8×256b) | **32 MAC/组** (`VPMADDUBSW`+`VPMADDWD`) | **2×** | 零溢出（16 个 YMM 精确配额） |
+| **`i8mm`** | ARMv8.6-A `FEAT_I8MM` | `4 × 4` | 4×128b (`2×2` tiles) | **32 MAC/指令** (`SMMLA`) | **4×** | 零溢出，零水平归约 |
+| **`neon`** | ARMv8.2-A `FEAT_DotProd` | `4 × 4` | `V0..V15` (16×128b) | **16 MAC/指令** (`SDOT`) | **4×** | 零溢出（32 个 V 寄存器充裕） |
+| **`neon-base`** | ARMv8.0-A Baseline NEON | `1×4` / 分块 | `V0..V3` (128b `int32`) | **16 MAC/对** (`SMULL`+`SMLAL2`+`SADALP`) | 标量→矢量兜底 | 零溢出 |
 
-当剩余行数 $M_{\text{rem}} < M_r$（例如 Greedy 解码 $M=1$）时，无缝回落到 `1 × 4` 微内核（`dot4AVX512` / `dot4AVX2` / `dot4NEON`）与 `1 × 1` 尾部内核。
+当剩余行数 $M_{\text{rem}} < M_r$（例如 Greedy 解码 $M=1$）时，所有后端无缝回落到 `1 × 4` 微内核与 `1 × 1` 尾部内核。
 
-### 5.6 F32 注意力汇编与快速超越函数
+### 5.6 SIMD F32 算子与快速超越函数
 
-- **`DotF32` / `AxpyF32`**：按 CPU 能力分别分发至 AVX-512（16-lane `VFMADD231PS`）、AVX2+FMA（8-lane `VFMADD231PS`）、ARM64 NEON（4-lane `VFMLA`）或 4 路展开的纯 Go 回退实现，直接加速 Encoder Self-Attention 与 Decoder Cross-Attention 的内积与加权求和。
+- **x86-64 全算子 SIMD（`avx512` / `avx2`）**：除 INT8 GEMM 外，x86-64 后端对推理热路径中的浮点与非线性算子均提供 AVX-512（16-lane）/ AVX2（8-lane）汇编实现：
+  - **`QuantizeF32`**：矢量缩放、就近舍入、饱和打包至 `[-127, 127]`（AVX-512 同步完成 `^0x80` 偏移）。
+  - **`LayerNorm`**：矢量均值/方差归约与仿射变换 `gamma * (x - mean) * invStd + beta`，保持 `float64` 级数值稳定性。
+  - **`ReLU`**：单指令矢量 `VMAXPS` 零截断，直接加速 Encoder/Decoder FFN 与 SSRU 激活。
+  - **`DotF32` / `AxpyF32`**：16-lane / 8-lane `VFMADD231PS`（ARM64 对应 4-lane NEON `VFMLA`），直接加速 Self-Attention 与 Cross-Attention。
 - **`FastExpF32` 与 `FastSigmoidF32`**（`internal/kernels/ops.go`）：
   - 将输入钳位到 $[-88, 88]$，执行 Cody-Waite 范围归约：$n = \text{round}(x \cdot \log_2 e)$，$r = (x - n \cdot \ln 2_{\text{hi}}) - n \cdot \ln 2_{\text{lo}} \in [-\frac{\ln 2}{2}, \frac{\ln 2}{2}]$。
   - 在归约区间上使用 **5 阶 Chebyshev 极小极大（Minimax）多项式** 逼近 $e^r$，最后通过 IEEE-754 指数位构造 `math.Float32frombits(uint32(n+127) << 23)` 完成 $2^n$ 缩放（含 $n=-127$ 次正规数特判）。
   - 全区间最大相对误差仅 **$2.6 \times 10^{-7}$**，兼顾 Softmax 与 SSRU 遗忘门的数值稳定性与无分支高速计算。
+
+### 5.7 跨架构 QEMU ARM64 三级 ISA 自动验证（`scripts/test_arm64_qemu.sh`）
+
+为了在没有物理 ARM64 机器的 x86-64 开发机与 CI 环境中持续验证全部 3 级 ARM64 汇编后端（含手写 `WORD` 机器码编码与运行时 `AT_HWCAP` 自动分发），仓库内置了自动化脚本 `scripts/test_arm64_qemu.sh`：
+
+1. **自动定位模拟环境**：依次检查 `$QEMU_AARCH64`、`PATH` 与 `$HOME/.local/qemu/usr/bin/qemu-aarch64-static`，定位静态链接的 QEMU 用户态模拟器。
+2. **零 CGo 交叉编译**：使用 `CGO_ENABLED=0 GOOS=linux GOARCH=arm64` 静态交叉编译 `./internal/kernels` 测试二进制（`kernels.test`）与 `./cmd/translate` 推理可执行文件（`translate-arm64`）。
+3. **三级 CPU 型号逐一验证**：通过 QEMU 的 `-cpu` 参数精确控制暴露给 Linux `auxv`（`HWCAP` / `HWCAP2`）的硬件特性位，依次运行全套内核单元测试：
+   - **`-cpu max`**：同时开启 `FEAT_I8MM` 与 `FEAT_DotProd`，验证 ARMv8.6 `i8mm`（`SMMLA` 机器码 `0x4e80a400`）、`neon`（`SDOT`）、`neon-base` 与 `generic` 四者的位精确一致性及自动分发。
+   - **`-cpu neoverse-n1`**：仅开启 ARMv8.2 `FEAT_DotProd`（无 `I8MM`），验证运行时自动降级分发至 `neon` 后端。
+   - **`-cpu cortex-a53`**：仅暴露 ARMv8.0 基础 NEON（无 `I8MM`、无 `DotProd`），验证运行时自动降级分发至 `neon-base` 后端并安全执行 `SMULL`/`SMLAL` + `SADALP`。
+4. **端到端真模型冒烟测试**：当本地存在 `./model_data`（或传入参数 `$1` 指定模型目录）时，在 QEMU `-cpu max` 下运行 `translate-arm64 -from en -to de`，端到端验证分词、编码、SSRU 解码、Shortlist 投影与译文输出全链路无误。
 
 ---
 
@@ -335,10 +406,10 @@ SDOT Vd.4S, Vn.16B, Vm.16B = 0x4e809400 | (Rm << 16) | (Rn << 5) | Rd
 2. **核对权重布局与量化系数**：检查新层权重是 `[Out, In]` 还是 `[In, Out]`（对应 `packLinear` 的 `transposed` 参数），以及是否存在 `*_QuantMultA` 静态激活乘子。
 3. **逐层数值对齐**：在 `internal/model/` 中用 `-backend generic`（纯 Go 参考实现）作为数值基准，比对 Encoder 首层输出、Cross-Attention Cache 及第 0 步 logits 与参考实现（如 `marian-decoder`）的误差，再切换回 SIMD 后端验证。
 
-### 7.3 如何编写新指令集后端（如 ARM64 `I8MM` / `SVE`）
+### 7.3 如何编写新指令集后端（如 ARM64 `SVE` / `SVE2` 或 `AVX10`）
 
 得益于 `kernels.Backend` 接口与 `PackedMatrix` 的解耦设计，新增硬件指令集后端只需 4 步：
-1. **CPU 特性探测**：在 `internal/kernels/dispatch_arm64.go`（或对应架构分发文件）中检测 `cpu.ARM64.HasI8MM` / `cpu.ARM64.HasSVE`，并在 `init()` 与 `SelectBackend()` 中注册优先级（如 `i8mm > neon > generic`）。
-2. **实现汇编微内核**：新增 `dot_i8mm_arm64.s`，利用 ARMv8.6-A `SMMLA`（单条指令完成 `2×8 × 8×2 -> 2×2` 矩阵乘加，即 32 MAC/指令）编写寄存器分块微内核；若 Go 汇编器尚无助记符，可沿用 `dot_neon_arm64.s` 中的 `WORD $0x...` 机器码宏方式。
-3. **封装 `Backend` 实现**：新增 `backend_i8mm_arm64.go`，实现 `Name()`、`PackWeights()`、`QuantizeF32()`、`MatMulI8()`、`MatMulI8Shortlist()`。若新指令需要特定的 8-byte 交错布局，可在 `PackWeights` 中打包并在 `PackedMatrix` 中记录对齐信息，同时保持对 `MatMulI8Shortlist` 的按行索引能力。
-4. **正确性与性能验证**：在 `internal/kernels/backend_test.go` 中将新后端加入与 `generic` 的全尺寸随机矩阵一致性测试（覆盖 `M=1..17`, `N=1..65`, `K=1..257` 及 Shortlist 子集）和微基准测试，确保零精度回退。
+1. **CPU 特性探测**：在 `internal/kernels/dispatch_arm64.go`（或对应架构分发文件）中检测新特性位（如 `cpu.ARM64.HasSVE` / `HasSVE2`），并在 `init()` 与 `SelectBackend()` 中注册优先级（如 `sve2 > i8mm > neon > neon-base > generic`）。
+2. **实现汇编微内核**：新增对应 `.s` 汇编文件，利用可变长向量或矩阵扩展指令编写寄存器分块微内核；若 Go 汇编器尚无对应助记符，可沿用 `dot_neon_arm64.s` 中 `SDOT`（`0x4e809400`）与 `SMMLA`（`0x4e80a400`）的 `WORD $0x...` 机器码宏方式。
+3. **封装 `Backend` 实现**：新增对应 `backend_*.go`，实现 `Name()`、`PackWeights()`、`QuantizeF32()`、`MatMulI8()`、`MatMulI8Shortlist()`，并保持对 `MatMulI8Shortlist` 的按行索引能力。
+4. **跨架构正确性与性能验证**：在 `internal/kernels/backend_test.go` 中将新后端加入与 `generic` 的全尺寸随机矩阵位精确一致性测试（覆盖 `M=1..17`, `N=1..65`, `K=1..257` 及 Shortlist 子集）和微基准测试，并通过 `scripts/test_arm64_qemu.sh` 在 QEMU 多 CPU 配置下完成回归验证。

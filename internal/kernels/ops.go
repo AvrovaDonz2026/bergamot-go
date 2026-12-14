@@ -102,10 +102,9 @@ func axpyF32Generic(dst, x []float32, alpha float32) {
 	}
 }
 
-// LayerNorm 对 src 中每一行长度为 dim 的向量执行层归一化并写入 dst（支持多行及原位 dst==src）。
-// scale 与 bias 均可为 nil。内部采用 4 路展开 F32 均值累加 + SIMD DotF32 方差计算，
-// 并以单次 invStd 乘法替代逐元素除法。
-func LayerNorm(dst, src, scale, bias []float32, dim int, eps float32) {
+// layerNormGeneric 是跨平台回退的层归一化实现，支持多行、原位 dst==src 以及 scale/bias 为 nil。
+// 内部采用 4 路展开 F32 均值累加 + SIMD DotF32 方差计算，并以单次 invStd 乘法替代逐元素除法。
+func layerNormGeneric(dst, src, scale, bias []float32, dim int, eps float32) {
 	if dim <= 0 || len(src) == 0 {
 		return
 	}
@@ -196,8 +195,8 @@ func LayerNorm(dst, src, scale, bias []float32, dim int, eps float32) {
 	}
 }
 
-// SoftmaxInPlace 基于 FastExpF32 对切片 x 执行数值稳定的原位 Softmax。
-func SoftmaxInPlace(x []float32) {
+// softmaxInPlaceGeneric 是跨平台标量原位 Softmax 回退实现（基于 FastExpF32）。
+func softmaxInPlaceGeneric(x []float32) {
 	if len(x) == 0 {
 		return
 	}
@@ -219,8 +218,59 @@ func SoftmaxInPlace(x []float32) {
 	}
 }
 
-// ReLUInPlace 对切片 x 执行原位 ReLU 激活（max(0, x)）。
-func ReLUInPlace(x []float32) {
+// ssruUpdateGeneric 是跨平台标量 SSRU 状态更新回退实现：
+// f = sigmoid(gate[i]), c[i] = f*c[i] + (1-f)*xProj[i], h[i] = max(c[i], 0)。
+func ssruUpdateGeneric(h, c, gate, xProj []float32) {
+	n := len(h)
+	if len(c) < n {
+		n = len(c)
+	}
+	if len(gate) < n {
+		n = len(gate)
+	}
+	if len(xProj) < n {
+		n = len(xProj)
+	}
+	for i := 0; i < n; i++ {
+		f := FastSigmoidF32(gate[i])
+		ci := f*c[i] + (1.0-f)*xProj[i]
+		c[i] = ci
+		if ci < 0 {
+			h[i] = 0
+		} else {
+			h[i] = ci
+		}
+	}
+}
+
+// AttentionHeadF32 计算单头缩放点积注意力：
+// 先清零 out[:headDim]，再计算 scores[t] = DotF32(q[:headDim], k[t*kStride:t*kStride+headDim]) * scale，
+// 对 scores[:seqLen] 执行原位 SoftmaxInPlace，最后按权重累加 AxpyF32（跳过零权重）。
+func AttentionHeadF32(out, q, k, v, scores []float32, seqLen, headDim, kStride, vStride int, scale float32) {
+	if headDim <= 0 || seqLen <= 0 {
+		return
+	}
+	outH := out[:headDim]
+	clear(outH)
+	qh := q[:headDim]
+	sc := scores[:seqLen]
+	for t := 0; t < seqLen; t++ {
+		kOff := t * kStride
+		sc[t] = DotF32(qh, k[kOff:kOff+headDim]) * scale
+	}
+	SoftmaxInPlace(sc)
+	for t := 0; t < seqLen; t++ {
+		w := sc[t]
+		if w == 0 {
+			continue
+		}
+		vOff := t * vStride
+		AxpyF32(outH, v[vOff:vOff+headDim], w)
+	}
+}
+
+// reluInPlaceGeneric 是跨平台标量原位 ReLU 激活回退实现（max(0, x)）。
+func reluInPlaceGeneric(x []float32) {
 	for i, v := range x {
 		if v < 0 {
 			x[i] = 0

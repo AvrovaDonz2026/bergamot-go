@@ -184,15 +184,9 @@ func (m *Model) DecoderStep(
 		layer.RnnW.forward(m.Backend, xProj, x, 1, &sc.qsc)
 
 		c := state.SSRU[li]
+		kernels.SSRUUpdate(y, c, fGate, xProj)
 		for i := 0; i < d; i++ {
-			f := kernels.FastSigmoidF32(fGate[i])
-			ci := f*c[i] + (1.0-f)*xProj[i]
-			c[i] = ci
-			ht := ci
-			if ht < 0 {
-				ht = 0
-			}
-			y[i] = ht + x[i]
+			y[i] += x[i]
 		}
 		kernels.LayerNorm(x, y, layer.RnnLnScale, layer.RnnLnBias, d, layerNormEps)
 
@@ -200,22 +194,17 @@ func (m *Model) DecoderStep(
 		layer.CtxWq.forward(m.Backend, q, x, 1, &sc.qsc)
 		kMat := cache.K[li]
 		vMat := cache.V[li]
-		clear(attnOut)
 
 		for head := 0; head < h; head++ {
 			hOff := head * dh
-			qh := q[hOff : hOff+dh]
-			for j := 0; j < s; j++ {
-				kj := kMat[j*d+hOff : j*d+hOff+dh]
-				scores[j] = kernels.DotF32(qh, kj) * invSqrtDh
-			}
-			kernels.SoftmaxInPlace(scores)
-
-			outH := attnOut[hOff : hOff+dh]
-			for j := 0; j < s; j++ {
-				vj := vMat[j*d+hOff : j*d+hOff+dh]
-				kernels.AxpyF32(outH, vj, scores[j])
-			}
+			kernels.AttentionHeadF32(
+				attnOut[hOff:hOff+dh],
+				q[hOff:hOff+dh],
+				kMat[hOff:],
+				vMat[hOff:],
+				scores,
+				s, dh, d, d, invSqrtDh,
+			)
 		}
 
 		layer.CtxWo.forward(m.Backend, proj, attnOut, 1, &sc.qsc)
@@ -313,18 +302,11 @@ func (m *Model) DecoderStepBatch(
 			c := beams[b].SSRU[li]
 			fg := fGate[off : off+d]
 			xp := xProj[off : off+d]
-			xb := x[off : off+d]
 			yb := y[off : off+d]
-			for i := 0; i < d; i++ {
-				f := kernels.FastSigmoidF32(fg[i])
-				ci := f*c[i] + (1.0-f)*xp[i]
-				c[i] = ci
-				ht := ci
-				if ht < 0 {
-					ht = 0
-				}
-				yb[i] = ht + xb[i]
-			}
+			kernels.SSRUUpdate(yb, c, fg, xp)
+		}
+		for i := 0; i < bd; i++ {
+			y[i] += x[i]
 		}
 		kernels.LayerNorm(x, y, layer.RnnLnScale, layer.RnnLnBias, d, layerNormEps)
 
@@ -332,7 +314,6 @@ func (m *Model) DecoderStepBatch(
 		layer.CtxWq.forward(m.Backend, q, x, B, &sc.qsc)
 		kMat := cache.K[li]
 		vMat := cache.V[li]
-		clear(attnOut)
 
 		for b := 0; b < B; b++ {
 			bOff := b * d
@@ -340,18 +321,14 @@ func (m *Model) DecoderStepBatch(
 			ab := attnOut[bOff : bOff+d]
 			for head := 0; head < h; head++ {
 				hOff := head * dh
-				qh := qb[hOff : hOff+dh]
-				for j := 0; j < s; j++ {
-					kj := kMat[j*d+hOff : j*d+hOff+dh]
-					scores[j] = kernels.DotF32(qh, kj) * invSqrtDh
-				}
-				kernels.SoftmaxInPlace(scores)
-
-				outH := ab[hOff : hOff+dh]
-				for j := 0; j < s; j++ {
-					vj := vMat[j*d+hOff : j*d+hOff+dh]
-					kernels.AxpyF32(outH, vj, scores[j])
-				}
+				kernels.AttentionHeadF32(
+					ab[hOff:hOff+dh],
+					qb[hOff:hOff+dh],
+					kMat[hOff:],
+					vMat[hOff:],
+					scores,
+					s, dh, d, d, invSqrtDh,
+				)
 			}
 		}
 

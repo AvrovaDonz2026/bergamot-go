@@ -49,7 +49,7 @@ type Workspace struct {
 	kSlab []float32
 	vSlab []float32
 
-	// 解码器复用的步级缓冲、贪心解码 SSRU 状态与 beam search 批处理辅助切片。
+	// 解码器复用的步级缓冲、贪心解码 SSRU 状态与 beam search 批处理池化结构。
 	decScratch     *DecoderScratch
 	decState       *DecoderState
 	decStateSlab   []float32
@@ -57,6 +57,16 @@ type Workspace struct {
 	topK           []scoredTok
 	beamStates     []*DecoderState
 	beamPrevTokens []int32
+
+	// Beam search 池化缓冲：消除每步 DecoderState.Clone、token 切片拷贝、candidates 切片与 seen map 的堆分配。
+	beamStatePool  []*DecoderState
+	beamStateSlabs [][]float32
+	beamStateUsed  []bool
+	beamActive     []beamHyp
+	beamNext       []beamHyp
+	beamCands      []beamCand
+	beamFinished   []beamHyp
+	beamNodes      []beamNode
 }
 
 func (m *Model) newWorkspace() *Workspace {
@@ -94,6 +104,47 @@ func (ws *Workspace) ensureCache(decDepth, srcLen, dim int) {
 		off := li * perLayer
 		ws.cache.K[li] = ws.kSlab[off : off+perLayer]
 		ws.cache.V[li] = ws.vSlab[off : off+perLayer]
+	}
+}
+
+// ensureBeamPool 确保 Workspace 内至少有 beamSize 个可复用的独立 DecoderState 槽位。
+// 每个槽位拥有独立的连续 float32 slab，供 beam search 写时复制复用而无需堆分配。
+func (ws *Workspace) ensureBeamPool(beamSize, decDepth, dim int) {
+	if len(ws.beamStatePool) < beamSize {
+		need := beamSize - len(ws.beamStatePool)
+		perState := decDepth * dim
+		bigSlab := make([]float32, need*perState)
+		for i := 0; i < need; i++ {
+			slab := bigSlab[i*perState : (i+1)*perState]
+			ssru := make([][]float32, decDepth)
+			for li := 0; li < decDepth; li++ {
+				ssru[li] = slab[li*dim : (li+1)*dim]
+			}
+			ws.beamStatePool = append(ws.beamStatePool, &DecoderState{SSRU: ssru})
+			ws.beamStateSlabs = append(ws.beamStateSlabs, slab)
+		}
+	}
+	if len(ws.beamStateUsed) < beamSize {
+		ws.beamStateUsed = make([]bool, beamSize)
+	}
+	if cap(ws.beamStates) < beamSize {
+		ws.beamStates = make([]*DecoderState, beamSize)
+	}
+	if cap(ws.beamPrevTokens) < beamSize {
+		ws.beamPrevTokens = make([]int32, beamSize)
+	}
+	if cap(ws.beamActive) < beamSize {
+		ws.beamActive = make([]beamHyp, 0, beamSize)
+	}
+	if cap(ws.beamNext) < beamSize {
+		ws.beamNext = make([]beamHyp, 0, beamSize)
+	}
+	candCap := beamSize * beamSize * 2
+	if cap(ws.beamCands) < candCap {
+		ws.beamCands = make([]beamCand, 0, candCap)
+	}
+	if cap(ws.beamFinished) < beamSize*2 {
+		ws.beamFinished = make([]beamHyp, 0, beamSize*2)
 	}
 }
 

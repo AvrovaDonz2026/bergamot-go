@@ -1,47 +1,45 @@
-# bergamot-go (v3)
+# bergamot-go (v4)
 
-纯 Go（`CGO_ENABLED=0`）实现的 **Firefox Translations（Bergamot / Marian NMT）** 多语言专用 CPU 推理引擎，内置 **x86-64 AVX-512 VNNI**、**x86-64 AVX2** 与 **ARM64 NEON DotProd (`SDOT`)** 三套汇编 SIMD 后端、118 语种自动发现与英语 Pivot 路由、多核并发分句工作池以及轻量 HTTP JSON 服务。
+纯 Go（`CGO_ENABLED=0`）实现的 **Firefox Translations（Bergamot / Marian NMT）** 多语言专用 CPU 推理引擎，内置 **5 级 CPU SIMD 汇编后端矩阵**（x86-64 `avx512` / `avx2` + ARM64 完整 3 级 `i8mm` / `neon` / `neon-base`）、118 语种自动发现与英语 Pivot 路由、多核并发分句工作池、轻量 HTTP JSON 服务以及 QEMU 跨架构自动化验证。
 
-> 📖 **完整架构与底层原理详解请阅读：[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**（涵盖模块分层与端到端数据流、Marian/SentencePiece/Shortlist 二进制格式、Transformer+SSRU 计算图、三大 SIMD 后端的数学证明与寄存器分块、并发内存池及二次开发指南）。
+> 📖 **完整架构与底层原理详解请阅读：[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**（涵盖模块分层与端到端数据流、Marian/SentencePiece/Shortlist 二进制格式、Transformer+SSRU 计算图、5 级 SIMD 后端的数学证明与寄存器分块、QEMU ARM64 验证流程、并发内存池及二次开发指南）。
 
-## v3 核心升级
+## v4 核心升级
 
-- **SIMD 量化与寄存器分块 GEMM 微内核（大幅削减权重访存带宽）**：
-  - `avx512`（`amd64`）：`4×4` `VPDPBUSD` 微内核（16 个 ZMM 累加器，每轮 **1,024 MAC**，权重复用率 4×），配合 `^0x80` 激活量化与预计算 `ColSum` 零点补偿。
-  - `avx2`（`amd64`）：`2×4` `VPABSB`+`VPSIGNB`+`VPMADDUBSW` 微内核（权重/激活钳位 `[-127, 127]` 保证零 `int16` 饱和溢出，权重复用率 2×）。
-  - `neon`（`arm64`）：`4×4` ARMv8.2-A `SDOT` 微内核（16 个 V 累加器，原生有符号乘累加，零寄存器溢出，权重复用率 4×）。
-- **SIMD F32 注意力与快速超越函数**：
-  - `DotF32` / `AxpyF32`（AVX-512 / AVX2 / NEON FMA 汇编），加速 Encoder Self-Attention 与 Decoder Cross-Attention（最高 **13.4×** 提速）。
-  - `FastExpF32`（最大相对误差 `2.6e-7`）与 `FastSigmoidF32`，加速 Softmax 与 SSRU 遗忘门。
-- **Batched Beam Search 与零 GC Workspace 池**：
-  - 支持 Greedy 与带 Marian 长度归一化、早停及写时按需状态克隆的 Beam Search（支持束级批处理复用权重）。
-  - `sync.Pool` 复用 Encoder/Decoder `Workspace` 与 Cross-Attention KV Cache 缓冲，推理期低 GC 压力且天然并发安全。
-- **文本规范化与 CJK → 拉丁语跨句智能空格**：
-  - SentencePiece 纯 Go 分词器支持空白规范化与 NMT-NFKC 预处理对齐。
-  - `internal/splitter` 修复 CJK 原文（如 `。！？` 后无空格）译为英文/德文等拉丁语系时的粘连问题，`Join` 自动在拉丁相邻句间补入单个空格，同时保持 CJK → CJK 无空格拼接。
-- **全量多语言支持（适配全部 118 个 Firefox 语种对）**：
-  - 支持联合词表（`vocab.*.spm`）与分离词表（`srcvocab.*.spm` + `trgvocab.*.spm`），同时兼容绑定与非绑定嵌入权重（`Wemb` / `encoder_Wemb` / `decoder_Wemb` / `decoder_ff_logit_out_W`）。
-  - `internal/hub`：语言别名归一化（`zh`→`zh-Hans` 等）、本地自动发现、**自动两跳英语 Pivot 路由**（如 `zh → de` 自动串联 `zh-Hans-en` + `en-de`）、纯 Go 一键下载解压模型。
-  - `cmd/translate`：支持单模型 CLI、多语言自动路由 CLI 及 `-serve :8080` 纯 Go HTTP JSON API 服务。
+- **完整 3 级 ARM64 汇编后端（`i8mm` → `neon` → `neon-base` → `generic`）**：
+  - **`i8mm`**（ARMv8.6-A `FEAT_I8MM`）：基于 `SMMLA`（`0x4e80a400`，`2×8 × 8×2 → 2×2` = **32 MAC/指令**，2× 于 `SDOT`）的 `4×4` 寄存器分块微内核，零水平归约开销，充分发挥 Apple M2+/M3/M4、AWS Graviton 3/4 与 Neoverse N2/V1/V2 算力。
+  - **`neon`**（ARMv8.2-A `FEAT_DotProd`）：`4×4` `SDOT` 微内核（16 MAC/指令，16 个 V 累加器零溢出，权重复用率 4×），适配 Apple M1、Graviton 2、Neoverse N1 等处理器。
+  - **`neon-base`**（ARMv8.0-A 基线 NEON 兜底）：采用 `SMULL`/`SMLAL` + `SADALP` 实现零溢出矢量乘累加，覆盖无 `DotProd` 的老款 ARMv8.0 设备（如 Cortex-A53 / Raspberry Pi 3），避免回退至标量 Go。
+- **x86-64 全算子 SIMD 加速（`avx512` → `avx2` → `generic`）**：
+  - **`avx512`**：`4×4` `VPDPBUSD` 微内核（16 个 ZMM 累加器，每轮 **1,024 MAC**，权重复用率 4×，`^0x80` 激活量化 + `ColSum` 零点补偿）。
+  - **`avx2`**：`2×4` `VPABSB`+`VPSIGNB`+`VPMADDUBSW` 零饱和微内核（权重/激活钳位 `[-127, 127]`，权重复用率 2×）。
+  - **全热路径 x86 SIMD 算子**：全面加速 **`QuantizeF32`**、**`LayerNorm`**、**`ReLU`**、**`DotF32`** 与 **`AxpyF32`**，配合高精度 `FastExpF32`（最大相对误差 `2.6e-7`）与 `FastSigmoidF32`，消除归一化、激活与量化瓶颈。
+- **x86-64 宿主机 QEMU ARM64 三级 ISA 自动验证**：
+  - 新增 `scripts/test_arm64_qemu.sh`，自动交叉编译 `CGO_ENABLED=0 GOOS=linux GOARCH=arm64` 测试与推理二进制，并通过 `qemu-aarch64-static` 依次在 `-cpu max`（`i8mm`）、`-cpu neoverse-n1`（`neon`）与 `-cpu cortex-a53`（`neon-base`）下运行内核单测，且在存在 `model_data` 时自动执行 `en → de` 端到端冒烟测试。
+- **Batched Beam Search、零 GC Workspace 池与 118 语种多语言能力**：
+  - 支持 Greedy 与带 Marian 长度归一化、早停及写时按需状态克隆的 Beam Search；`sync.Pool` 复用 Encoder/Decoder `Workspace` 与 Cross-Attention KV Cache 缓冲。
+  - SentencePiece 纯 Go 分词器支持空白规范化与 NMT-NFKC 预处理对齐；`internal/splitter` 在 CJK → 拉丁语跨句拼接时自动补入单个空格，保持 CJK → CJK 无空格拼接。
+  - `internal/hub` 支持全部 118 个 Firefox 语种对自动发现、联合/分离词表、绑定/非绑定嵌入权重、**自动两跳英语 Pivot 路由**（如 `zh → de`）及纯 Go 一键下载解压；`cmd/translate` 提供单模型 CLI、多语言 CLI 与 `-serve :8080` HTTP JSON 服务。
 
 ## 目录结构
 
 ```text
 bergamot-go/
 ├── docs/
-│   └── ARCHITECTURE.md      # 系统架构、二进制格式、SIMD 数学证明与扩展指南
-├── cmd/translate/           # CLI 与 HTTP JSON 翻译服务
+│   └── ARCHITECTURE.md       # 系统架构、二进制格式、5 级 SIMD 数学证明与扩展指南
+├── cmd/translate/            # CLI 与 HTTP JSON 翻译服务
 ├── internal/
-│   ├── kernels/             # AVX-512 / AVX2 / ARM64 NEON 汇编内核 + 分发 + 基准测试
-│   ├── marian/              # Marian v1 二进制权重与 YAML 配置解析
-│   ├── spm/                 # 纯 Go SentencePiece Unigram 分词器
-│   ├── shortlist/           # 二进制 Lexical Shortlist 解析
-│   ├── splitter/            # 多语言分句与段落重组（含 CJK->Latin 智能空格）
-│   ├── hub/                 # 118 语种模型发现、下载与英语 Pivot 路由
-│   ├── model/               # Encoder / SSRU Decoder / sync.Pool Workspace / Beam Search
-│   └── engine/              # 多语言懒加载缓存 + 多核并发 Worker Pool
+│   ├── kernels/              # 5 级 CPU SIMD 汇编内核 (avx512/avx2/i8mm/neon/neon-base) + 分发 + 基准测试
+│   ├── marian/               # Marian v1 二进制权重与 YAML 配置解析
+│   ├── spm/                  # 纯 Go SentencePiece Unigram 分词器
+│   ├── shortlist/            # 二进制 Lexical Shortlist 解析
+│   ├── splitter/             # 多语言分句与段落重组（含 CJK->Latin 智能空格）
+│   ├── hub/                  # 118 语种模型发现、下载与英语 Pivot 路由
+│   ├── model/                # Encoder / SSRU Decoder / sync.Pool Workspace / Beam Search
+│   └── engine/               # 多语言懒加载缓存 + 多核并发 Worker Pool
 └── scripts/
-    └── download_model.sh    # 模型下载脚本
+    ├── download_model.sh     # 模型下载脚本
+    └── test_arm64_qemu.sh    # QEMU ARM64 三级 ISA 自动测试与端到端冒烟脚本
 ```
 
 ## 快速开始
@@ -79,9 +77,16 @@ curl -X POST http://127.0.0.1:8080/translate \
   -d '{"from":"zh","to":"de","text":"纯Go推理引擎在CPU上运行得非常快。"}'
 ```
 
-### 4. 运行测试与微内核基准
+### 4. 运行测试、QEMU ARM64 跨架构验证与微内核基准
 
 ```bash
+# 本机单元测试与微内核基准
 CGO_ENABLED=0 go test ./...
 CGO_ENABLED=0 go test -bench=. ./internal/kernels/...
+
+# 在 x86-64 宿主机上通过 QEMU 验证全部 3 级 ARM64 ISA (max / neoverse-n1 / cortex-a53)
+bash scripts/test_arm64_qemu.sh
+
+# 若模型位于自定义目录，可传入路径以同时执行 ARM64 端到端 en -> de 冒烟测试
+bash scripts/test_arm64_qemu.sh ./model_data
 ```
