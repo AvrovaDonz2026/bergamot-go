@@ -80,7 +80,12 @@ curl -X POST http://127.0.0.1:8080/translate \
 ### 4. 运行测试、QEMU ARM64 跨架构验证与微内核基准
 
 ```bash
-# 本机单元测试与微内核基准
+# 离线单元测试（不需要模型）
+CGO_ENABLED=0 go test -short ./...
+
+# 完整测试还需要英德和中英模型。已有模型可将 BERGAMOT_TEST_MODELS 设为 model_data 的绝对路径。
+bash scripts/download_model.sh
+bash scripts/download_model.sh model_data/zh-Hans-en zh-Hans-en
 CGO_ENABLED=0 go test ./...
 CGO_ENABLED=0 go test -bench=. ./internal/kernels/...
 

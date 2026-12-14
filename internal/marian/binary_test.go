@@ -3,11 +3,12 @@ package marian
 import (
 	"math"
 	"testing"
+
+	"bergamot-go/internal/testmodel"
 )
 
-const testModelPath = "/working_dir/c_90fae79fbe925f18/model_data/ende/model.ende.intgemm.alphas.bin"
-
 func TestLoadRealModel(t *testing.T) {
+	testModelPath := testmodel.Path(t, "ende/model.ende.intgemm.alphas.bin")
 	mf, err := Load(testModelPath)
 	if err != nil {
 		t.Fatalf("Load(%q) failed: %v", testModelPath, err)

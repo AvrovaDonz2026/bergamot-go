@@ -1,0 +1,70 @@
+name: Tests
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CGO_ENABLED: '0'
+
+jobs:
+  test:
+    name: Linux ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    env:
+      MODEL_REVISION: 0d04cc6efe4c1930330a29c6ae6c51338cdad853
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - name: Build CLI
+        run: go build -o "$RUNNER_TEMP/translate" ./cmd/translate
+      - name: Run offline tests
+        run: go test -short ./...
+      - name: Cache test models
+        id: models
+        uses: actions/cache@v5
+        with:
+          path: model_data
+          key: models-${{ env.MODEL_REVISION }}-${{ hashFiles('scripts/download_model.sh') }}
+      - name: Download test models
+        if: steps.models.outputs.cache-hit != 'true'
+        run: |
+          bash scripts/download_model.sh
+          bash scripts/download_model.sh model_data/zh-Hans-en zh-Hans-en
+      - name: Run full suite with real models
+        run: go test ./...
+
+  arm64-qemu:
+    name: Linux arm64 (QEMU)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - name: Install QEMU
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-user-static
+      - name: Build CLI and test ARM64 kernels on three CPU profiles
+        run: bash scripts/test_arm64_qemu.sh

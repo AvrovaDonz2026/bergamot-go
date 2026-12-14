@@ -3,14 +3,12 @@ package spm
 import (
 	"strings"
 	"testing"
-)
 
-const (
-	testVocabPath   = "/working_dir/c_90fae79fbe925f18/model_data/ende/vocab.ende.spm"
-	testZhVocabPath = "/working_dir/c_90fae79fbe925f18/model_data/zh-Hans-en/vocab.zhen.spm"
+	"bergamot-go/internal/testmodel"
 )
 
 func TestLoadAndRoundTripRealVocab(t *testing.T) {
+	testVocabPath := testmodel.Path(t, "ende/vocab.ende.spm")
 	tok, err := Load(testVocabPath)
 	if err != nil {
 		t.Fatalf("Load(%q) failed: %v", testVocabPath, err)
@@ -78,6 +76,7 @@ func TestLoadAndRoundTripRealVocab(t *testing.T) {
 }
 
 func TestNMTNFKCFullwidthChinesePunctuation(t *testing.T) {
+	testZhVocabPath := testmodel.Path(t, "zh-Hans-en/vocab.zhen.spm")
 	tok, err := Load(testZhVocabPath)
 	if err != nil {
 		t.Fatalf("Load(%q) failed: %v", testZhVocabPath, err)

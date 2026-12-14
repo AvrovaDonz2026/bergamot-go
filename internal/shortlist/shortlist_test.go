@@ -3,11 +3,12 @@ package shortlist
 import (
 	"slices"
 	"testing"
+
+	"bergamot-go/internal/testmodel"
 )
 
-const testShortlistPath = "/working_dir/c_90fae79fbe925f18/model_data/ende/lex.50.50.ende.s2t.bin"
-
 func TestLoadAndFilterRealShortlist(t *testing.T) {
+	testShortlistPath := testmodel.Path(t, "ende/lex.50.50.ende.s2t.bin")
 	sl, err := Load(testShortlistPath)
 	if err != nil {
 		t.Fatalf("Load(%q) failed: %v", testShortlistPath, err)

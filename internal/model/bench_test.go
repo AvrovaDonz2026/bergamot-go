@@ -1,7 +1,6 @@
 package model
 
 import (
-	"os"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -10,30 +9,14 @@ import (
 	"bergamot-go/internal/marian"
 	"bergamot-go/internal/shortlist"
 	"bergamot-go/internal/spm"
+	"bergamot-go/internal/testmodel"
 )
 
 const benchEnDeSentence = "The quick brown fox jumps over the lazy dog while translating modern web pages locally on CPU."
 
-func resolveEnDeDir() string {
-	candidates := []string{
-		"../model_data/ende",
-		"../../../model_data/ende",
-		"/working_dir/c_90fae79fbe925f18/model_data/ende",
-	}
-	for _, dir := range candidates {
-		if _, err := os.Stat(filepath.Join(dir, "model.ende.intgemm.alphas.bin")); err == nil {
-			return dir
-		}
-	}
-	return ""
-}
-
 func loadEnDeTranslator(tb testing.TB) *Translator {
 	tb.Helper()
-	dir := resolveEnDeDir()
-	if dir == "" {
-		tb.Skip("skipping: model_data/ende not found")
-	}
+	dir := testmodel.Path(tb, "ende")
 
 	mf, err := marian.Load(filepath.Join(dir, "model.ende.intgemm.alphas.bin"))
 	if err != nil {

@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"bergamot-go/internal/testmodel"
 )
 
 func TestNormalizeLang(t *testing.T) {
@@ -41,25 +43,8 @@ func TestNormalizeLang(t *testing.T) {
 	}
 }
 
-func realModelDataDir(t *testing.T) string {
-	t.Helper()
-	// From internal/hub, ../../../model_data resolves to /working_dir/c_90fae79fbe925f18/model_data
-	// (which is ../model_data from the project root).
-	candidates := []string{
-		filepath.Clean(filepath.Join("..", "..", "..", "model_data")),
-		filepath.Clean(filepath.Join("..", "model_data")),
-	}
-	for _, c := range candidates {
-		if info, err := os.Stat(c); err == nil && info.IsDir() {
-			return c
-		}
-	}
-	t.Fatalf("real model_data directory not found in %v", candidates)
-	return ""
-}
-
 func TestRealModelDataDiscoverAndPivotRoute(t *testing.T) {
-	modelsDir := realModelDataDir(t)
+	modelsDir := testmodel.Path(t, "")
 
 	// 1. DiscoverPair(modelsDir, "en", "de") finds ende
 	ende, err := DiscoverPair(modelsDir, "en", "de")

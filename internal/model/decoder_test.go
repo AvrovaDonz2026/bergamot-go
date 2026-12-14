@@ -9,22 +9,13 @@ import (
 	"bergamot-go/internal/marian"
 	"bergamot-go/internal/shortlist"
 	"bergamot-go/internal/spm"
-)
-
-const (
-	testEnDeModel     = "/working_dir/c_90fae79fbe925f18/model_data/ende/model.ende.intgemm.alphas.bin"
-	testEnDeVocab     = "/working_dir/c_90fae79fbe925f18/model_data/ende/vocab.ende.spm"
-	testEnDeShortlist = "/working_dir/c_90fae79fbe925f18/model_data/ende/lex.50.50.ende.s2t.bin"
-
-	testZhEnModel     = "/working_dir/c_90fae79fbe925f18/model_data/zh-Hans-en/model.zhen.intgemm.alphas.bin"
-	testZhEnVocab     = "/working_dir/c_90fae79fbe925f18/model_data/zh-Hans-en/vocab.zhen.spm"
-	testZhEnShortlist = "/working_dir/c_90fae79fbe925f18/model_data/zh-Hans-en/lex.50.50.zhen.s2t.bin"
+	"bergamot-go/internal/testmodel"
 )
 
 // TestDecoderStepBatchMatchesSingle 验证 DecoderStepBatch (M = 4) 与逐假设调用 DecoderStep (M = 1)
 // 在输出 logits 与更新后的 SSRU 状态上数值等价。
 func TestDecoderStepBatchMatchesSingle(t *testing.T) {
-	mf, err := marian.Load(testEnDeModel)
+	mf, err := marian.Load(testmodel.Path(t, "ende/model.ende.intgemm.alphas.bin"))
 	if err != nil {
 		t.Fatalf("marian.Load failed: %v", err)
 	}
@@ -32,11 +23,11 @@ func TestDecoderStepBatchMatchesSingle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("model.New failed: %v", err)
 	}
-	tok, err := spm.Load(testEnDeVocab)
+	tok, err := spm.Load(testmodel.Path(t, "ende/vocab.ende.spm"))
 	if err != nil {
 		t.Fatalf("spm.Load failed: %v", err)
 	}
-	sl, err := shortlist.Load(testEnDeShortlist)
+	sl, err := shortlist.Load(testmodel.Path(t, "ende/lex.50.50.ende.s2t.bin"))
 	if err != nil {
 		t.Fatalf("shortlist.Load failed: %v", err)
 	}
@@ -104,7 +95,7 @@ func TestDecoderStepBatchMatchesSingle(t *testing.T) {
 
 // TestTranslateZhEnBeam4WithNMTNFKC 验证 zh->en 模型在 beam=4 批处理解码与 nmt_nfkc 归一化下的译文质量。
 func TestTranslateZhEnBeam4WithNMTNFKC(t *testing.T) {
-	mf, err := marian.Load(testZhEnModel)
+	mf, err := marian.Load(testmodel.Path(t, "zh-Hans-en/model.zhen.intgemm.alphas.bin"))
 	if err != nil {
 		t.Fatalf("marian.Load failed: %v", err)
 	}
@@ -112,11 +103,11 @@ func TestTranslateZhEnBeam4WithNMTNFKC(t *testing.T) {
 	if err != nil {
 		t.Fatalf("model.New failed: %v", err)
 	}
-	tok, err := spm.Load(testZhEnVocab)
+	tok, err := spm.Load(testmodel.Path(t, "zh-Hans-en/vocab.zhen.spm"))
 	if err != nil {
 		t.Fatalf("spm.Load failed: %v", err)
 	}
-	sl, err := shortlist.Load(testZhEnShortlist)
+	sl, err := shortlist.Load(testmodel.Path(t, "zh-Hans-en/lex.50.50.zhen.s2t.bin"))
 	if err != nil {
 		t.Fatalf("shortlist.Load failed: %v", err)
 	}
