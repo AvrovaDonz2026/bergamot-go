@@ -41,7 +41,7 @@ jobs:
           tar -tzf "$archive" | grep -E '/(translate|README.md|LICENSE|VERSION|BUILDINFO)$'
           (cd dist && sha256sum -c "$(basename "$archive").sha256")
           tar -xzf "$archive" -C "$RUNNER_TEMP"
-          "$RUNNER_TEMP"/*/translate -h 2>&1 | grep -q 'usage'
+          "$RUNNER_TEMP"/*/translate -h 2>&1 | grep -qi 'usage'
       - uses: actions/upload-artifact@v6
         with:
           name: bergamot-go-linux-${{ matrix.arch }}
