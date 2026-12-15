@@ -21,6 +21,18 @@ Firefox Translations（基于 Bergamot Project 与 Marian NMT）的蒸馏学生�
 
 ## 2. 模块分层与端到端数据流
 
+| 源码入口 | 职责 |
+| --- | --- |
+| `bergamot.go` | 公开 Go API，提供单次翻译和批量翻译 |
+| `cmd/translate/` | 命令行程序、HTTP 翻译服务与健康检查 |
+| `cmd/libbergamot/`、`examples/translate.c` | C 接口、引擎句柄管理与调用示例 |
+| `internal/engine/` | 模型缓存、分句调度、工作池与 HTTP 请求聚合 |
+| `internal/hub/`、`internal/splitter/` | 模型发现与下载、语言路由、分句与段落重组 |
+| `internal/marian/`、`internal/spm/`、`internal/shortlist/` | Marian 权重、SentencePiece 分词与候选词表 |
+| `internal/model/` | 编码器、SSRU 解码器、贪心微批与束搜索 |
+| `internal/kernels/` | CPU 后端选择、汇编内核与独立矩阵工具 |
+| `scripts/` | 模型下载、打包、基准与 QEMU 验证，命令见[构建与测试指南](../BUILD.md) |
+
 ### 2.1 分层架构图
 
 ```mermaid
