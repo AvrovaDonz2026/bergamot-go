@@ -1,3 +1,4 @@
+# 构建阶段
 FROM golang:bookworm AS builder
 
 WORKDIR /src
@@ -5,7 +6,8 @@ ENV GOTOOLCHAIN=auto
 
 COPY . .
 
-RUN bash scripts/build_release.sh dist \
+RUN git config --global --add safe.directory /src \
+    && bash scripts/build_release.sh dist \
     && mkdir -p /out \
     && tar -xzf dist/*.tar.gz -C /out --strip-components=1
 
@@ -21,5 +23,4 @@ COPY --from=builder /out/translate /usr/local/bin/translate
 VOLUME ["/app/model_data"]
 
 ENTRYPOINT ["translate"]
-
 CMD ["-h"]
