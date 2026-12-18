@@ -22,5 +22,6 @@ COPY --from=builder /out/translate /usr/local/bin/translate
 
 VOLUME ["/app/model_data"]
 
+EXPOSE 8080
 ENTRYPOINT ["translate"]
-CMD ["-h"]
+CMD ["-serve", ":8080", "-models-dir", "/app/model_data", "-download"]
